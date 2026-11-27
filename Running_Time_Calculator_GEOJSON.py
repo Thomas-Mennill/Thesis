@@ -1022,7 +1022,7 @@ def calculate_davis_resistance(rolling_stock_attributes, v,):
 
 
 def calculate_route_data(route_network, station_stops_for_route=(), infrastructure_graph=None, vehicle_type="conventional", rolling_stock_data=None,):
-    """Calculate running data from one directed route network."""
+    """Calculate running data using the configured constant traction for maglev."""
     if rolling_stock_data is None:
         raise ValueError("Rolling-stock data is required for route calculation")
     attributes = resolve_rolling_stock_attributes(
@@ -1043,6 +1043,7 @@ def calculate_route_data(route_network, station_stops_for_route=(), infrastructu
     )
     if is_maglev:
         required_attributes.extend([
+            "length (m)",
             "width (m)",
             "height (m)",
             "drag coefficient",
@@ -1070,6 +1071,8 @@ def calculate_route_data(route_network, station_stops_for_route=(), infrastructu
     MAX_CENTRIPETAL_ACCELERATION = 0.15 #g
     MAX_TRAIN_SPEED = attributes["max speed (km/h)"] / 3.6
     F_max = attributes["max tractive force (n)"]
+    if is_maglev:
+        F_maglev = F_max
     F_brake = brake_acceleration * rotating_factor * m
     if is_maglev:
         train_width = attributes["width (m)"]
@@ -1339,8 +1342,13 @@ def calculate_route_data(route_network, station_stops_for_route=(), infrastructu
             strategy = "accelerating"
 
         if strategy == "accelerating" and velocities[k-1] !=0:
+            tractive_force = (
+                F_maglev
+                if is_maglev
+                else min(P_axle / velocities[k - 1], F_max)
+            )
             dv = (
-                min(P_axle / velocities[k - 1], F_max)
+                tractive_force
                 - m * g * math.sin(alphas_uniform[i - 1])
                 - resistance_function(velocities[k - 1])
             ) * dt / (rotating_factor * m)
@@ -1352,8 +1360,9 @@ def calculate_route_data(route_network, station_stops_for_route=(), infrastructu
         
         #handles initial case where velocity is 0
         elif strategy == "accelerating" and velocities[k-1] == 0:
+            tractive_force = F_maglev if is_maglev else F_max
             dv = (
-                F_max
+                tractive_force
                 - m * g * math.sin(alphas_uniform[i - 1])
                 - resistance_function(velocities[k - 1])
             ) * dt / (rotating_factor * m)

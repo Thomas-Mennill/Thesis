@@ -12,7 +12,6 @@
 "Breukelen__Woerden.geojson"
 "Bunnik.geojson"
 "Bunnik__Driebergen-Zeist.geojson"
-"Diemen_Zuid__Duivendrecht.geojson"
 "Driebergen-Zeist.geojson"
 "Driebergen-Zeist__Maarn.geojson"
 "Duiven.geojson"
@@ -60,4 +59,10 @@
 "Amsterdam_Zuid.geojson"
 "Amsterdam_RAI__Duivendrecht.geojson"
 "Amsterdam_Bijlmer_ArenA__Amsterdam_RAI.geojson"
-"Bunnik__Utrecht_Vaartsche_Rijn.geojson"
+Bunnik__Utrecht_Vaartsche_Rijn.geojson"
+Arnhem_Zuid__Elst.geojson
+Elst.geojson
+Elst__Nijmegen_Lent.geojson
+Nijmegen_Lent.geojson
+Nijmegen__Nijmegen_Lent.geojson
+Nijmegen.geojson

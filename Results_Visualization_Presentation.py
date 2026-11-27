@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 import folium
 import pandas as pd
 
@@ -364,11 +365,13 @@ def plot_string_diagram(
     show: bool = True,
     close: bool = True,
     schedule_label: str = "Final",
+    station_stops_only: bool = False,
 ) -> None:
     """Plot and optionally save a filtered railway string diagram.
 
-    Only ``run_through``, arrival, and departure events at stations in
-    ``STATION_ORDER`` are retained.
+    Only station events at stations in ``STATION_ORDER`` are retained.
+    When ``station_stops_only`` is enabled, only arrivals and departures are
+    included.
     """
     station_positions = {
         station: station_positions[station] for station in station_order
@@ -378,6 +381,8 @@ def plot_string_diagram(
         f"({schedule_label} schedule)"
     )
     included_events = {"run_through", "arrive", "arrival", "depart", "departure"}
+    if station_stops_only:
+        included_events = {"arrive", "arrival", "depart", "departure"}
     filtered_routes = [
         TrainRoute(
             train_id=route.train_id,
@@ -435,6 +440,10 @@ def plot_string_diagram(
     axis.set_ylabel("Station")
     axis.set_xlabel("Time")
     axis.set_title(title)
+    axis.xaxis.set_major_locator(
+        mdates.MinuteLocator(byminute=range(0, 60, 5))
+    )
+    axis.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
     axis.grid(axis="both", linestyle=":", linewidth=0.7, alpha=0.7)
     axis.legend(
         title="Train",
@@ -557,6 +566,7 @@ def main() -> None:
             show=False,
             close=False,
             schedule_label="Initial",
+            station_stops_only=True,
         )
         initial_central_output = args.output.with_name(
             f"{args.output.stem}_initial_central_corridor{args.output.suffix}"
@@ -569,6 +579,7 @@ def main() -> None:
             show=False,
             close=False,
             schedule_label="Initial",
+            station_stops_only=True,
         )
         initial_outputs.extend([initial_output, initial_central_output])
     speed_map_outputs = []

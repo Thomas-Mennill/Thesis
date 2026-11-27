@@ -193,19 +193,40 @@ route_construction.attr(
     arrowsize="0.7",
 )
 
-#Split Network into Sections
+
+#Main graph
 methodology_graph.node("ORM_Speeds", "Speed Limits", shape="ellipse")
 methodology_graph.node("ORM_Platforms", "Platform Locations", shape="ellipse")
 methodology_graph.node("ORM_Geometry", "Railway Geometry", shape="ellipse")
 methodology_graph.node("ORM_Signals", "Signal Locations", shape="ellipse")
-methodology_graph.node("ORM_Data", "Open Railway Map Dataset", shape="ellipse")
-methodology_graph.node("ORM_Noise_Removal", "Remove unwanted data", shape="diamond")
-methodology_graph.node("ORM_Node_Redefinition", "Redefine railway network nodes", shape="square")
-methodology_graph.node("ORM_ID_Definition", "Assign a unique, unchanging ID to each edge and node", shape="diamond")
-methodology_graph.node("ORM_Node_Edge_Assignment", "Assign edges and nodes to stations", shape="diamond")
-methodology_graph.node("ORM_Splitting", "Split railway network into stations and sections", shape="diamond")
-methodology_graph.node("stations", "A set of station subgraphs", shape="ellipse")
-methodology_graph.node("sections", "A set of section subgraphs", shape="ellipse")
+methodology_graph.node("ORM_Data", "Other railway data", shape="ellipse")
+methodology_graph.node("Split_Network", "Split Network ", shape="square")
+
+#Split Network into Sections
+split_network.node("ORM_Speeds", "Speed Limits", shape="ellipse")
+split_network.node("ORM_Platforms", "Platform Locations", shape="ellipse")
+split_network.node("ORM_Geometry", "Railway Geometry", shape="ellipse")
+split_network.node("ORM_Signals", "Signal Locations", shape="ellipse")
+split_network.node("ORM_Data", "Other railway data", shape="ellipse")
+split_network.node("ORM_Noise_Removal", "Remove unwanted data", shape="diamond")
+split_network.node("ORM_Node_Redefinition", "Redefine nodes", shape="square")
+split_network.node("ORM_ID_Definition", "Assign IDs", shape="diamond")
+split_network.node("ORM_Node_Edge_Assignment", "Assign station membership", shape="diamond")
+split_network.node("ORM_Splitting", "Split railway network", shape="diamond")
+split_network.node("stations", "Station subgraphs", shape="ellipse")
+split_network.node("sections", "Section subgraphs", shape="ellipse")
+
+split_network.edge("ORM_Geometry", "ORM_Noise_Removal")
+split_network.edge("ORM_Signals", "ORM_Noise_Removal")
+split_network.edge("ORM_Data"   , "ORM_Noise_Removal")
+split_network.edge("ORM_Noise_Removal", "ORM_Node_Redefinition")
+split_network.edge("ORM_Platforms", "ORM_Node_Redefinition")
+split_network.edge("ORM_Speeds", "ORM_Node_Redefinition")
+split_network.edge("ORM_Node_Redefinition", "ORM_ID_Definition")
+split_network.edge("ORM_ID_Definition", "ORM_Node_Edge_Assignment")
+split_network.edge("ORM_Node_Edge_Assignment", "ORM_Splitting")
+split_network.edge("ORM_Splitting", "stations")
+split_network.edge("ORM_Splitting", "sections")
 
 #Redefine Nodes sub-process
 redefine_nodes.node("noiseless_data", "Preprocessed Data", shape="ellipse")
