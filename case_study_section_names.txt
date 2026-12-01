@@ -31,8 +31,6 @@
 "Utrecht_Centraal.geojson"
 "Utrecht_Centraal__Utrecht_Vaartsche_Rijn.geojson"
 "Utrecht_Centraal__Utrecht_Zuilen.geojson"
-"Utrecht_Lunetten.geojson"
-"Utrecht_Lunetten__Utrecht_Vaartsche_Rijn.geojson"
 "Utrecht_Vaartsche_Rijn.geojson"
 "Utrecht_Zuilen.geojson"
 "Veenendaal_West.geojson"
@@ -66,3 +64,9 @@ Elst__Nijmegen_Lent.geojson
 Nijmegen_Lent.geojson
 Nijmegen__Nijmegen_Lent.geojson
 Nijmegen.geojson
+Arnhem_Presikhaaf__Velp.geojson
+Velp.geojson
+Rheden__Velp.geojson
+Rheden.geojson
+Dieren__Rheden.geojson
+Dieren.geojson

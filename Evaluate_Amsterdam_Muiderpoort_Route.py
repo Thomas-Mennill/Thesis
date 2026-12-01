@@ -109,16 +109,15 @@ def build_diagnostic_graph():
 
 	graph = splitter.nx.MultiGraph()
 	splitter.add_track_edges(graph, filtered)
-	splitter.split_edges_at_platform_ends(graph, filtered, platform_names)
-	splitter.add_station_end_boundaries_by_platform_end_axis(
-		graph, filtered, platform_names
-	)
+	splitter.add_dataset_location_nodes(graph, filtered)
+	splitter.mark_platform_end_nodes(graph, filtered, platform_names)
 	splitter.classify_junction_locations(graph)
-	splitter.remove_redundant_station_boundaries(graph)
-	splitter.remove_unreachable_platform_ends(graph)
 	splitter.reduce_graph_to_locations(graph)
 	station_nodes = splitter.station_nodes_from_retained_platforms(graph)
 	splitter.assign_station_edges(
+		graph, station_nodes, filtered, platform_names
+	)
+	splitter.add_station_end_boundaries_by_platform_end_axis(
 		graph, station_nodes, filtered, platform_names
 	)
 	return graph, station_nodes

@@ -46,20 +46,43 @@ def load_route_station_stops(csv_file):
     if not rows:
         raise ValueError(f"Route file {csv_file!r} is empty")
 
+    event_blocks = []
+    for time_column, header in enumerate(rows[0]):
+        if (
+            header.strip().casefold() == "time"
+            and time_column >= 2
+            and time_column + 1 < len(rows[0])
+            and rows[0][time_column + 1].strip().casefold() == "platform"
+        ):
+            station_column = time_column - 1
+            train_id = rows[0][station_column].strip()
+            if train_id:
+                event_blocks.append((station_column, train_id))
+
     station_stops = {}
-    for column, header in enumerate(rows[0]):
-        train_id = header.strip()
-        if not train_id.isdigit():
-            continue
-        train_number = int(train_id)
-        stops = []
-        for row in rows[1:]:
-            if column >= len(row):
+    if event_blocks:
+        for station_column, train_id in event_blocks:
+            stops = []
+            for row in rows[1:]:
+                if station_column >= len(row):
+                    continue
+                station = row[station_column].strip()
+                if station and (not stops or stops[-1] != station):
+                    stops.append(station)
+            station_stops[train_id] = stops
+    else:
+        for column, header in enumerate(rows[0]):
+            train_id = header.strip()
+            if not train_id:
                 continue
-            station = row[column].strip()
-            if station and (not stops or stops[-1] != station):
-                stops.append(station)
-        station_stops[train_number] = stops
+            stops = []
+            for row in rows[1:]:
+                if column >= len(row):
+                    continue
+                station = row[column].strip()
+                if station and (not stops or stops[-1] != station):
+                    stops.append(station)
+            station_stops[train_id] = stops
     if not station_stops:
         raise ValueError(f"No train station stops found in {csv_file!r}")
     return station_stops
@@ -106,8 +129,7 @@ def load_route_stop_durations(csv_file=ROUTE_DATA_FILE):
         if not route_id:
             continue
         try:
-            train_id = int(route_id)
-            stop_durations[train_id] = float(duration_row[column])
+            stop_durations[route_id] = float(duration_row[column])
         except (IndexError, ValueError) as error:
             raise ValueError(
                 f"Invalid stop duration for route {route_id!r}"
@@ -138,8 +160,8 @@ def load_route_train_types(csv_file=ROUTE_DATA_FILE):
         if not route_id:
             continue
         try:
-            train_types[int(route_id)] = type_row[column].strip()
-        except (IndexError, ValueError) as error:
+            train_types[route_id] = type_row[column].strip()
+        except IndexError as error:
             raise ValueError(
                 f"Invalid train type for route {route_id!r}"
             ) from error

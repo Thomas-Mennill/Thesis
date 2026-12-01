@@ -1,4 +1,4 @@
-"""Construct shortest feasible train routes from required track edges."""
+"""Construct shortest feasible train routes from timetable station stops."""
 
 from __future__ import annotations
 
@@ -8,126 +8,121 @@ import heapq
 import math
 import pickle
 import argparse
+from datetime import time
 from pathlib import Path
 
+import folium
 import networkx as nx
 from shapely.geometry import Point
 
+TIME_WINDOW_START = None
+TIME_WINDOW_END = None
+TIME_WINDOW_DWELL_OVERLAP = True
+DEFAULT_TIMETABLE = Path(__file__).with_name(
+    "ns_station_schedule_2026-11-27_routes.csv"
+)
+DEFAULT_PLATFORM_ASSIGNMENT_MAP = Path(__file__).with_name(
+    "platform_assignment_map.html"
+)
 
-def load_route_station_stops(csv_file="rail_routes.csv"):
-    """Return station stops grouped by train ID from the timetable CSV."""
+
+def load_timetable_routes(csv_file):
+    """Load station and platform stops from the NS schedule route-block CSV."""
     with Path(csv_file).open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.reader(handle))
     if not rows:
         raise ValueError(f"Route file {csv_file!r} is empty")
 
-    station_stops = {}
-    for column, header in enumerate(rows[0]):
-        if not header.strip().isdigit():
-            continue
-        train_id = rows[0][column].strip()
-        try:
-            train_number = int(train_id)
-        except ValueError as error:
-            raise ValueError(
-                f"Invalid train ID {train_id!r} in column {column + 1}"
-            ) from error
-        stops = []
-        for row in rows[1:]:
-            if column >= len(row):
-                continue
-            station = row[column].strip()
-            if station and (not stops or stops[-1] != station):
-                stops.append(station)
-        station_stops[train_number] = stops
-    if not station_stops:
-        raise ValueError(f"No train station stops found in {csv_file!r}")
-    return station_stops
-
-
-def load_route_station_stops_files(*csv_files):
-    """Merge station stops from multiple timetable CSV files."""
-    if not csv_files:
-        raise ValueError("At least one station-stop CSV file is required")
-    station_stops = {}
-    for csv_file in csv_files:
-        for train_id, stops in load_route_station_stops(csv_file).items():
-            if train_id in station_stops:
-                raise ValueError(
-                    f"Train ID {train_id} appears in multiple station-stop "
-                    f"files"
-                )
-            station_stops[train_id] = stops
-    return station_stops
-
-
-def _parse_integer_list(value, *, field_name):
-    """Parse a comma-separated list of positive integer IDs."""
-    values = []
-    for item in str(value).split(","):
-        item = item.strip()
-        if not item:
-            continue
-        try:
-            number = int(item)
-        except ValueError as error:
-            raise ValueError(
-                f"{field_name} contains a non-integer value: {item!r}"
-            ) from error
-        if number < 1:
-            raise ValueError(f"{field_name} contains invalid ID {number}")
-        values.append(number)
-    return values
-
-
-def load_rail_routes(csv_file="required_edges.csv"):
-    """Load route definitions from the column-oriented route CSV.
-
-    The first row of each column contains one or more train IDs. Non-empty
-    cells below it contain the edge IDs required by those trains.
-    """
-    with Path(csv_file).open(encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.reader(handle))
-    if not rows:
-        raise ValueError(f"Route file {csv_file!r} is empty")
-
-    width = max(len(row) for row in rows)
     routes = []
-    for column in range(width):
-        header = rows[0][column].strip() if column < len(rows[0]) else ""
-        if header:
-            try:
-                train_ids = _parse_integer_list(
-                    header, field_name=f"column {column + 1} header"
+    train_ids = set()
+    for time_column, header in enumerate(rows[0]):
+        if (
+            header.strip().casefold() == "time"
+            and time_column >= 2
+            and time_column + 1 < len(rows[0])
+            and rows[0][time_column + 1].strip().casefold() == "platform"
+        ):
+            event_column = time_column - 2
+            station_column = time_column - 1
+            train_id = rows[0][station_column].strip()
+            if not train_id:
+                continue
+            if train_id in train_ids:
+                raise ValueError(
+                    f"Train ID {train_id!r} appears more than once in "
+                    f"{csv_file!r}"
                 )
-            except ValueError:
-                if column != 0 or header.casefold() != "edges":
-                    raise
-                train_ids = [column + 1]
-        else:
-            train_ids = [column + 1]
-        edge_ids = []
-        for row in rows[1:]:
-            if column < len(row) and row[column].strip():
-                edge_ids.extend(
-                    _parse_integer_list(
-                        row[column],
-                        field_name=f"column {column + 1}",
+            train_ids.add(train_id)
+            stops = []
+            for row in rows[1:]:
+                event = (
+                    row[event_column].strip()
+                    if event_column < len(row)
+                    else ""
+                )
+                station = (
+                    row[station_column].strip()
+                    if station_column < len(row)
+                    else ""
+                )
+                time = row[time_column].strip() if time_column < len(row) else ""
+                platform = (
+                    row[time_column + 1].strip()
+                    if time_column + 1 < len(row)
+                    else ""
+                )
+                if not any((event, station, time, platform)):
+                    continue
+                if not event or not station:
+                    raise ValueError(
+                        f"Incomplete event for train {train_id!r} in "
+                        f"{csv_file!r}"
                     )
+                event_type = event.casefold()
+                if event_type.startswith("arriv"):
+                    time_field = "arrival_time"
+                elif event_type.startswith("depart"):
+                    time_field = "departure_time"
+                else:
+                    raise ValueError(
+                        f"Unknown event {event!r} for train {train_id!r} "
+                        f"in {csv_file!r}"
+                    )
+                if stops and stops[-1]["station"] == station:
+                    existing_platform = stops[-1]["platform"]
+                    if (
+                        existing_platform
+                        and platform
+                        and existing_platform.casefold() != platform.casefold()
+                    ):
+                        raise ValueError(
+                            f"Train {train_id!r} has conflicting platforms "
+                            f"at {station!r}: {existing_platform!r} and "
+                            f"{platform!r}"
+                        )
+                    if platform and not existing_platform:
+                        stops[-1]["platform"] = platform
+                    if time:
+                        stops[-1][time_field] = time
+                    continue
+                stop = {
+                    "station": station,
+                    "platform": platform or None,
+                    "arrival_time": None,
+                    "departure_time": None,
+                }
+                if time:
+                    stop[time_field] = time
+                stops.append(stop)
+            if not stops:
+                raise ValueError(
+                    f"Train {train_id!r} has no station stops in {csv_file!r}"
                 )
-        if not edge_ids:
-            raise ValueError(
-                f"Route column {column + 1} has no required edges"
-            )
-        required_edges = tuple(dict.fromkeys(edge_ids))
-        for train_id in train_ids:
-            routes.append({
-                "train_id": train_id,
-                "route_column": column + 1,
-                "required_edges": required_edges,
-            })
+            routes.append({"train_id": train_id, "station_stops": stops})
     if not routes:
-        raise ValueError("No routes were found in the CSV")
+        raise ValueError(
+            f"No route-block timetable data found in {csv_file!r}"
+        )
     return routes
 
 
@@ -143,20 +138,6 @@ def _edge_length(first, second, attributes):
             (end[1] - start[1]) * 110540,
         )
     return total
-
-
-def _edge_lengths(network_graph):
-    lengths = {}
-    for first, second, key, attributes in network_graph.edges(
-        keys=True, data=True
-    ):
-        edge_id = attributes.get("edge_id")
-        if edge_id is None:
-            raise ValueError(
-                f"Network edge {(first, second, key)!r} has no edge_id"
-            )
-        lengths[str(edge_id)] = _edge_length(first, second, attributes)
-    return lengths
 
 
 def _edge_direction_from_node(attributes, node):
@@ -207,61 +188,483 @@ def _junction_angle(incoming_attributes, current, outgoing_attributes):
     )
 
 
-def _network_edges(network_graph):
-    """Index network edges by their stable edge ID."""
-    indexed = {}
-    for first, second, key, attributes in network_graph.edges(
+def _station_name(value):
+    if value in (None, "", "None"):
+        return None
+    return str(value).strip().casefold()
+
+
+def _time_seconds(value, description):
+    if isinstance(value, time):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = time.fromisoformat(value.strip())
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid {description} {value!r}; use HH:MM:SS"
+            ) from error
+    else:
+        raise ValueError(
+            f"Invalid {description} {value!r}; use HH:MM:SS"
+        )
+    if parsed.tzinfo is not None:
+        raise ValueError(f"{description.capitalize()} must not include a timezone")
+    return (
+        parsed.hour * 3600
+        + parsed.minute * 60
+        + parsed.second
+        + parsed.microsecond / 1_000_000
+    )
+
+
+def _time_is_in_window(value, window_start, window_end):
+    if window_start <= window_end:
+        return window_start <= value <= window_end
+    return value >= window_start or value <= window_end
+
+
+def _stop_overlaps_time_window(
+    stop,
+    window_start,
+    window_end,
+    dwell_overlap,
+):
+    arrival = stop.get("arrival_time")
+    departure = stop.get("departure_time")
+    arrival_seconds = (
+        _time_seconds(arrival, "arrival time") if arrival else None
+    )
+    departure_seconds = (
+        _time_seconds(departure, "departure time") if departure else None
+    )
+    if arrival_seconds is None or departure_seconds is None or not dwell_overlap:
+        return any(
+            _time_is_in_window(event_time, window_start, window_end)
+            for event_time in (arrival_seconds, departure_seconds)
+            if event_time is not None
+        )
+
+    day_seconds = 24 * 60 * 60
+    stop_end = departure_seconds
+    if stop_end < arrival_seconds:
+        stop_end += day_seconds
+    window_end_unwrapped = window_end
+    if window_end_unwrapped < window_start:
+        window_end_unwrapped += day_seconds
+    return any(
+        max(arrival_seconds, window_start + offset)
+        <= min(stop_end, window_end_unwrapped + offset)
+        for offset in (-day_seconds, 0, day_seconds)
+    )
+
+
+def filter_routes_by_time_window(
+    routes,
+    network_graph,
+    start_time,
+    end_time,
+    dwell_overlap=TIME_WINDOW_DWELL_OVERLAP,
+    station_names=None,
+):
+    """Keep complete routes stopping at the selected stations in the window."""
+    window_start = _time_seconds(start_time, "window start")
+    window_end = _time_seconds(end_time, "window end")
+    if station_names is None:
+        case_study_stations = {
+            station
+            for _, attributes in network_graph.nodes(data=True)
+            if (station := _station_name(attributes.get("station")))
+        }
+        case_study_stations.update(
+            station
+            for _, _, attributes in network_graph.edges(data=True)
+            if (station := _station_name(attributes.get("station")))
+        )
+    else:
+        case_study_stations = {
+            station
+            for name in station_names
+            if (station := _station_name(name))
+        }
+    if not case_study_stations:
+        raise ValueError(
+            "No station names are available for time-window filtering"
+        )
+
+    filtered_routes = []
+    for route in routes:
+        matches_window = False
+        for stop in route["station_stops"]:
+            station = _station_name(stop.get("station"))
+            if station not in case_study_stations:
+                continue
+            if not stop.get("arrival_time") and not stop.get("departure_time"):
+                raise ValueError(
+                    f"Train {route['train_id']!r} has no scheduled time for "
+                    f"case-study station {stop.get('station')!r}"
+                )
+            if _stop_overlaps_time_window(
+                stop,
+                window_start,
+                window_end,
+                dwell_overlap,
+            ):
+                matches_window = True
+                break
+        if matches_window:
+            filtered_routes.append(route)
+    return filtered_routes
+
+
+def _apply_configured_time_window(
+    routes,
+    network_graph_file,
+    start_time,
+    end_time,
+):
+    if start_time is None and end_time is None:
+        return routes
+    if start_time is None or end_time is None:
+        raise ValueError(
+            "Both time-window start and end must be specified"
+        )
+    with Path(network_graph_file).open("rb") as handle:
+        network_graph = pickle.load(handle)
+    filtered_routes = filter_routes_by_time_window(
+        routes,
+        network_graph,
+        start_time,
+        end_time,
+    )
+    print(
+        f"Kept {len(filtered_routes):,} of {len(routes):,} trains with a "
+        f"case-study stop between {start_time} and {end_time}."
+    )
+    return filtered_routes
+
+
+def _edge_station(network_graph, first, second, attributes):
+    station = _station_name(attributes.get("station"))
+    if station:
+        return station
+    first_station = _station_name(network_graph.nodes[first].get("station"))
+    second_station = _station_name(network_graph.nodes[second].get("station"))
+    if first_station and first_station == second_station:
+        return first_station
+    return None
+
+
+def _edge_platform_values(network_graph, first, second, attributes, station):
+    values = {
+        str(attributes[key]).strip().casefold()
+        for key in ("platform", "platform_id", "platform_number")
+        if attributes.get(key) not in (None, "")
+    }
+    for node in (first, second):
+        if _station_name(network_graph.nodes[node].get("station")) != station:
+            continue
+        values.update(
+            str(network_graph.nodes[node][key]).strip().casefold()
+            for key in ("platform", "platform_id", "platform_number")
+            if network_graph.nodes[node].get(key) not in (None, "")
+        )
+    return values
+
+
+def _edge_chosen_platform(network_graph, first, second, attributes, station):
+    for key in ("platform_number", "platform", "platform_id"):
+        value = attributes.get(key)
+        if value not in (None, ""):
+            return str(value).strip()
+
+    endpoint_values = {}
+    for node in (first, second):
+        if _station_name(network_graph.nodes[node].get("station")) != station:
+            continue
+        for key in ("platform_number", "platform", "platform_id"):
+            value = network_graph.nodes[node].get(key)
+            if value not in (None, ""):
+                label = str(value).strip()
+                endpoint_values.setdefault(label.casefold(), label)
+    if len(endpoint_values) == 1:
+        return next(iter(endpoint_values.values()))
+    return None
+
+
+def write_platform_assignment_map(
+    network_graph,
+    output_file=DEFAULT_PLATFORM_ASSIGNMENT_MAP,
+):
+    """Write a map of platform-tagged and untagged network edges."""
+    features = []
+    node_features = []
+    coordinates = []
+    for first, second, edge_key, attributes in network_graph.edges(
         keys=True, data=True
     ):
-        edge_id = attributes.get("edge_id")
-        if edge_id is None:
+        geometry = attributes.get("geometry") or [first, second]
+        if hasattr(geometry, "coords"):
+            geometry = list(geometry.coords)
+        try:
+            edge_coordinates = [
+                [float(coordinate[0]), float(coordinate[1])]
+                for coordinate in geometry
+            ]
+        except (IndexError, TypeError, ValueError) as error:
             raise ValueError(
-                f"Network edge {(first, second, key)!r} has no edge_id"
+                f"Edge {attributes.get('edge_id', edge_key)!r} has invalid "
+                "geometry for the platform-assignment map"
+            ) from error
+        if len(edge_coordinates) < 2:
+            raise ValueError(
+                f"Edge {attributes.get('edge_id', edge_key)!r} has fewer "
+                "than two geometry points"
             )
-        indexed.setdefault(str(edge_id), []).append(
-            (first, second, key, attributes)
+
+        station = _edge_station(network_graph, first, second, attributes)
+        platform_values = sorted(
+            _edge_platform_values(
+                network_graph,
+                first,
+                second,
+                attributes,
+                station,
+            )
         )
-    return indexed
-
-
-def _shortest_route_for_edges(network_graph, required_edges, minimum_junction_angle=90.0, heuristic_weight=2.0,):
-    """Find a feasible route through the required network edges in order."""
-    if heuristic_weight < 1.0:
-        raise ValueError("heuristic_weight must be at least 1")
-    edge_index = _network_edges(network_graph)
-    edge_lengths = _edge_lengths(network_graph)
-    required = tuple(str(edge_id) for edge_id in required_edges)
-    if not required:
-        raise ValueError("At least one required edge is needed")
-    missing = set(required) - set(edge_index)
-    if missing:
-        raise ValueError(f"Required edges are absent: {sorted(missing)}")
-    missing_lengths = set(required) - set(edge_lengths)
-    if missing_lengths:
-        raise ValueError(
-            f"Required edges have no network geometry: "
-            f"{sorted(missing_lengths)}"
+        chosen_platform = _edge_chosen_platform(
+            network_graph,
+            first,
+            second,
+            attributes,
+            station,
         )
-
-    edge_endpoints = {
-        edge_id: {
-            endpoint
-            for first, second, _key, _attributes
-            in edge_index[edge_id]
-            for endpoint in (first, second)
+        properties = {
+            "edge_id": str(attributes.get("edge_id", edge_key)),
+            "station": attributes.get("station") or "None",
+            "chosen_platform": chosen_platform or "None",
+            "platform_assignment": ", ".join(platform_values) or "None",
+            "platform_number": str(attributes.get("platform_number") or ""),
+            "platform": str(attributes.get("platform") or ""),
+            "platform_id": str(attributes.get("platform_id") or ""),
+            "from_node_id": str(
+                network_graph.nodes[first].get("node_id", "")
+            ),
+            "to_node_id": str(
+                network_graph.nodes[second].get("node_id", "")
+            ),
+            "has_platform_assignment": bool(platform_values),
         }
-        for edge_id in required
-    }
+        features.append({
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": edge_coordinates,
+            },
+            "properties": properties,
+        })
+        coordinates.extend(edge_coordinates)
 
-    def heuristic(current, next_index):
-        """Lower-bound travel to the next required edge."""
-        if next_index >= len(required):
-            return 0.0
-        return min(
-            _edge_length(current, endpoint, {})
-            for edge_id in required[next_index:]
-            for endpoint in edge_endpoints[edge_id]
-        )
+    for node, attributes in network_graph.nodes(data=True):
+        try:
+            node_coordinates = [float(node[0]), float(node[1])]
+        except (IndexError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Node {attributes.get('node_id', node)!r} has invalid "
+                "coordinates for the platform-assignment map"
+            ) from error
+
+        retained_for = attributes.get("retained_for")
+        if isinstance(retained_for, str):
+            retention_reasons = [
+                reason.strip()
+                for reason in retained_for.split(",")
+                if reason.strip()
+            ]
+        elif isinstance(retained_for, (list, tuple, set)):
+            retention_reasons = [
+                str(reason).strip()
+                for reason in retained_for
+                if str(reason).strip()
+            ]
+            if isinstance(retained_for, set):
+                retention_reasons.sort()
+        else:
+            retention_reasons = (
+                [str(retained_for).strip()]
+                if retained_for is not None and str(retained_for).strip()
+                else []
+            )
+
+        node_features.append({
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": node_coordinates,
+            },
+            "properties": {
+                "node_id": str(attributes.get("node_id", "")),
+                "station": attributes.get("station") or "None",
+                "retained_for": (
+                    ", ".join(dict.fromkeys(retention_reasons))
+                    or "No retention reason recorded"
+                ),
+            },
+        })
+        coordinates.append(node_coordinates)
+
+    if not features:
+        raise ValueError("Cannot create a platform map for an empty graph")
+
+    longitudes = [coordinate[0] for coordinate in coordinates]
+    latitudes = [coordinate[1] for coordinate in coordinates]
+    network_map = folium.Map(
+        location=[
+            (min(latitudes) + max(latitudes)) / 2,
+            (min(longitudes) + max(longitudes)) / 2,
+        ],
+        zoom_start=8,
+        tiles="OpenStreetMap",
+    )
+    folium.GeoJson(
+        {
+            "type": "FeatureCollection",
+            "features": features,
+        },
+        name="Platform assignments",
+        style_function=lambda feature: {
+            "color": (
+                "#ff0000"
+                if feature["properties"]["has_platform_assignment"]
+                else "#000000"
+            ),
+            "weight": 4,
+            "opacity": 0.9,
+        },
+        tooltip=folium.GeoJsonTooltip(
+            fields=[
+                "edge_id",
+                "station",
+                "chosen_platform",
+                "platform_assignment",
+                "platform_number",
+                "platform",
+                "platform_id",
+                "from_node_id",
+                "to_node_id",
+            ],
+            aliases=[
+                "Edge ID",
+                "Station",
+                "Chosen platform",
+                "Assigned platform value(s)",
+                "Platform number",
+                "Platform",
+                "Platform ID",
+                "From node ID",
+                "To node ID",
+            ],
+            sticky=True,
+        ),
+    ).add_to(network_map)
+    if node_features:
+        folium.GeoJson(
+            {
+                "type": "FeatureCollection",
+                "features": node_features,
+            },
+            name="Nodes",
+            marker=folium.CircleMarker(
+                radius=5,
+                color="#00897b",
+                weight=1,
+                fill=True,
+                fill_color="#00897b",
+                fill_opacity=0.95,
+            ),
+            tooltip=folium.GeoJsonTooltip(
+                fields=["node_id", "station", "retained_for"],
+                aliases=["Node ID", "Station", "Retention reason"],
+                sticky=True,
+            ),
+        ).add_to(network_map)
+    folium.LayerControl().add_to(network_map)
+    network_map.get_root().html.add_child(folium.Element(
+        """
+        <div style="position:fixed;bottom:30px;left:30px;z-index:9999;
+                    background:white;padding:8px;border:1px solid #777">
+          <div><span style="color:#ff0000">&#9632;</span>
+               Platform assigned</div>
+          <div><span style="color:#000000">&#9632;</span>
+               No platform assignment</div>
+          <div><span style="color:#00897b">&#9679;</span>
+               Network node</div>
+        </div>
+        """
+    ))
+    network_map.fit_bounds([
+        [min(latitudes), min(longitudes)],
+        [max(latitudes), max(longitudes)],
+    ])
+    network_map.save(output_file)
+    return output_file
+
+
+def _edge_matches_platform(
+    network_graph, first, second, attributes, station, platform
+):
+    if not platform:
+        return True
+    return str(platform).strip().casefold() in _edge_platform_values(
+        network_graph, first, second, attributes, station
+    )
+
+
+def _shortest_route_for_stops(
+    network_graph,
+    station_stops,
+    minimum_junction_angle=90.0,
+    train_id="<unknown>",
+):
+    """Find the shortest path through the assigned platform at each stop."""
+    stations = [_station_name(stop["station"]) for stop in station_stops]
+    if len(stations) < 2:
+        raise ValueError(f"Train {train_id!r} needs at least two stations")
+
+    platform_edges = []
+    for stop in station_stops:
+        station = _station_name(stop["station"])
+        candidates = []
+        for first, second, key, attributes in network_graph.edges(
+            keys=True, data=True
+        ):
+            if _edge_station(network_graph, first, second, attributes) != station:
+                continue
+            if _edge_matches_platform(
+                network_graph,
+                first,
+                second,
+                attributes,
+                station,
+                stop.get("platform"),
+            ):
+                candidates.append((first, second, key, attributes))
+        if not candidates:
+            platform = stop.get("platform")
+            if platform:
+                raise ValueError(
+                    f"Train {train_id!r} requests platform {platform!r} at "
+                    f"{stop['station']!r}, but the network graph has no "
+                    "matching platform track"
+                )
+            raise ValueError(
+                f"Train {train_id!r} stops at {stop['station']!r}, but the "
+                "network graph has no station track"
+            )
+        platform_edges.append(candidates)
+
+    if not 0.0 <= minimum_junction_angle < 180.0:
+        raise ValueError("minimum_junction_angle must be between 0 and 180")
 
     queue = []
     best = {}
@@ -286,53 +689,36 @@ def _shortest_route_for_edges(network_graph, required_edges, minimum_junction_an
             }
             for node in route_nodes
         ]
-        covered_count = state[3]
         return {
             "nodes": nodes,
             "node_ids": [item["node_id"] for item in nodes],
             "edge_ids": edge_ids,
             "length_meters": distance,
-            "complete": covered_count == len(required),
-            "covered_required_edges": list(required[:covered_count]),
+            "station_stops": copy.deepcopy(station_stops),
         }
 
-    for first, second, key, attributes in edge_index[required[0]]:
+    for first, second, key, attributes in platform_edges[0]:
+        edge_id = attributes.get("edge_id")
+        if edge_id is None:
+            raise ValueError(
+                f"Network edge {(first, second, key)!r} has no edge_id"
+            )
+        edge_length = _edge_length(first, second, attributes)
         for start, next_node in ((first, second), (second, first)):
-            edge_id = str(attributes["edge_id"])
-            edge_length = edge_lengths[edge_id]
             state = (start, next_node, key, 1)
             best[state] = edge_length
             initial_edges[state] = edge_id
-            heapq.heappush(
-                queue,
-                (
-                    edge_length + heuristic_weight * heuristic(next_node, 1),
-                    counter,
-                    edge_length,
-                    state,
-                ),
-            )
+            heapq.heappush(queue, (edge_length, counter, state))
             counter += 1
 
-    best_partial_state = None
-    best_partial_distance = math.inf
     while queue:
-        _priority, _, distance, state = heapq.heappop(queue)
+        distance, _, state = heapq.heappop(queue)
         if distance != best.get(state):
             continue
-        previous, current, incoming_key, next_index = state
-        if (
-            best_partial_state is None
-            or next_index > best_partial_state[3]
-            or (
-                next_index == best_partial_state[3]
-                and distance < best_partial_distance
-            )
-        ):
-            best_partial_state = state
-            best_partial_distance = distance
-        if next_index == len(required):
+        previous, current, incoming_key, next_stop = state
+        if next_stop == len(station_stops):
             return reconstruct_route(state, distance)
+
         for next_node in network_graph.neighbors(current):
             if next_node == previous:
                 continue
@@ -342,57 +728,71 @@ def _shortest_route_for_edges(network_graph, required_edges, minimum_junction_an
                         incoming_key
                     ]
                     if _junction_angle(
-                        incoming_attributes,
-                        current,
-                        attributes,
+                        incoming_attributes, current, attributes
                     ) <= minimum_junction_angle:
                         continue
-                edge_id = str(attributes["edge_id"])
-                new_index = next_index
-                if edge_id in required:
-                    if (
-                        next_index >= len(required)
-                        or edge_id != required[next_index]
+
+                edge_station = _edge_station(
+                    network_graph, current, next_node, attributes
+                )
+                new_stop_index = next_stop
+                if edge_station == stations[next_stop]:
+                    if _edge_matches_platform(
+                        network_graph,
+                        current,
+                        next_node,
+                        attributes,
+                        edge_station,
+                        station_stops[next_stop].get("platform"),
                     ):
-                        continue
-                    new_index += 1
-                new_distance = distance + edge_lengths[edge_id]
-                new_state = (current, next_node, key, new_index)
+                        new_stop_index += 1
+                elif edge_station in stations[next_stop + 1:]:
+                    if edge_station not in stations[:next_stop]:
+                        future_stop = next(
+                            stop
+                            for stop in station_stops[next_stop + 1:]
+                            if _station_name(stop["station"]) == edge_station
+                        )
+                        if _edge_matches_platform(
+                            network_graph,
+                            current,
+                            next_node,
+                            attributes,
+                            edge_station,
+                            future_stop.get("platform"),
+                        ):
+                            continue
+
+                edge_id = attributes.get("edge_id")
+                if edge_id is None:
+                    raise ValueError(
+                        f"Network edge {(current, next_node, key)!r} has "
+                        "no edge_id"
+                    )
+                new_distance = distance + _edge_length(
+                    current, next_node, attributes
+                )
+                new_state = (current, next_node, key, new_stop_index)
                 if new_distance < best.get(new_state, math.inf):
                     best[new_state] = new_distance
                     previous_states[new_state] = (state, edge_id)
                     heapq.heappush(
-                        queue,
-                        (
-                            new_distance + heuristic_weight * heuristic(
-                                next_node, new_index
-                            ),
-                            counter,
-                            new_distance,
-                            new_state,
-                        ),
+                        queue, (new_distance, counter, new_state)
                     )
                     counter += 1
-    if best_partial_state is None:
-        raise ValueError(
-            f"No route can start with edge {required[0]}"
-        )
-    partial_route = reconstruct_route(
-        best_partial_state,
-        best_partial_distance,
+
+    raise ValueError(
+        f"No feasible route for train {train_id!r} follows its station "
+        f"and platform sequence: {station_stops!r}"
     )
-    partial_route["uncovered_required_edges"] = list(
-        required[best_partial_state[3]:]
-    )
-    return partial_route
 
 
-def assign_routes(routes, network_graph_file="case_study_network.gpickle", minimum_junction_angle=90.0, heuristic_weight=2.0,):
-    """Assign the shortest feasible track route to every train definition.
-
-    If all required edges cannot be covered in order, the best partial
-    route is returned and displayed instead of aborting the remaining routes.
-    """
+def assign_routes(
+    routes,
+    network_graph_file="case_study_network.gpickle",
+    minimum_junction_angle=90.0,
+):
+    """Assign the shortest feasible path for each timetable route."""
     if not 0.0 <= minimum_junction_angle < 180.0:
         raise ValueError("minimum_junction_angle must be between 0 and 180")
     with Path(network_graph_file).open("rb") as handle:
@@ -400,22 +800,12 @@ def assign_routes(routes, network_graph_file="case_study_network.gpickle", minim
 
     assignments = []
     for route in routes:
-        required = tuple(route["required_edges"])
-        assignment = _shortest_route_for_edges(
+        assignment = _shortest_route_for_stops(
             network_graph,
-            required,
+            route["station_stops"],
             minimum_junction_angle,
-            heuristic_weight,
+            route["train_id"],
         )
-        if not assignment["complete"]:
-            covered = assignment["covered_required_edges"]
-            print(
-                f"No feasible route covers all required edges for train "
-                f"{route['train_id']}. Best partial route covers "
-                f"{len(covered)}/{len(required)} required edges: "
-                f"{assignment['edge_ids']}"
-            )
-            print(f"  Nodes: {assignment['nodes']}")
         assignments.append({**route, **assignment})
     return assignments
 
@@ -432,9 +822,8 @@ def build_route_graphs(assignments, network_graph_file):
         route_graph.graph.update(copy.deepcopy(network_graph.graph))
         route_graph.graph.update({
             "train_id": train_id,
-            "route_column": assignment.get("route_column"),
-            "required_edges": list(
-                assignment.get("required_edges", ())
+            "station_stops": copy.deepcopy(
+                assignment.get("station_stops", ())
             ),
             "assigned_edges": list(assignment["edge_ids"]),
             "route_node_ids": list(assignment["node_ids"]),
@@ -727,20 +1116,37 @@ def write_route_graphs(route_graphs, output_file="case_study_route_graphs.pkl"):
         pickle.dump(route_graphs, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def assign_routes_from_csv(csv_file="required_edges.csv", network_graph_file="case_study_network.gpickle", minimum_junction_angle=90.0, route_graph_output="case_study_route_graphs.pkl", station_graph_output="case_study_station_graph.gpickle", station_junction_graph_output="case_study_station_junction_graph.gpickle", existing_station_stops_file="existing_rail_routes.csv", new_station_stops_file="new_rail_routes.csv", heuristic_weight=2.0,):
-    """Load edge-based rail routes from CSV and assign feasible paths."""
+def assign_routes_from_timetable(
+    timetable_file=DEFAULT_TIMETABLE,
+    network_graph_file="case_study_network.gpickle",
+    minimum_junction_angle=90.0,
+    route_graph_output="case_study_route_graphs.pkl",
+    station_graph_output="case_study_station_graph.gpickle",
+    station_junction_graph_output="case_study_station_junction_graph.gpickle",
+    time_window_start=TIME_WINDOW_START,
+    time_window_end=TIME_WINDOW_END,
+):
+    """Load timetable routes and assign feasible paths through their platforms."""
+    routes = load_timetable_routes(timetable_file)
+    routes = _apply_configured_time_window(
+        routes,
+        network_graph_file,
+        time_window_start,
+        time_window_end,
+    )
     assignments = assign_routes(
-        load_rail_routes(csv_file),
+        routes,
         network_graph_file=network_graph_file,
         minimum_junction_angle=minimum_junction_angle,
-        heuristic_weight=heuristic_weight,
     )
     route_graphs = build_route_graphs(assignments, network_graph_file)
     write_route_graphs(route_graphs, route_graph_output)
-    station_stops_by_train = load_route_station_stops_files(
-        existing_station_stops_file,
-        new_station_stops_file,
-    )
+    station_stops_by_train = {
+        route["train_id"]: [
+            stop["station"] for stop in route["station_stops"]
+        ]
+        for route in routes
+    }
     with Path(network_graph_file).open("rb") as handle:
         infrastructure_graph = pickle.load(handle)
     write_station_graph(
@@ -760,9 +1166,16 @@ def assign_routes_from_csv(csv_file="required_edges.csv", network_graph_file="ca
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Assign shortest feasible routes to trains."
+        description="Construct shortest feasible routes from timetable stops."
     )
-    parser.add_argument("--routes", default="required_edges.csv")
+    parser.add_argument(
+        "--timetable",
+        default=DEFAULT_TIMETABLE,
+        help=(
+            "Route-block CSV produced by NS_Station_Schedule_To_CSV.py "
+            f"(default: {DEFAULT_TIMETABLE.name})."
+        ),
+    )
     parser.add_argument(
         "--network-graph",
         default="case_study_network.gpickle",
@@ -786,46 +1199,50 @@ def main():
         ),
     )
     parser.add_argument(
-        "--existing-station-stops",
-        default="existing_rail_routes.csv",
-        help="CSV containing station stops for existing trains.",
-    )
-    parser.add_argument(
-        "--new-station-stops",
-        default="new_rail_routes.csv",
-        help="CSV containing station stops for new trains.",
-    )
-    parser.add_argument(
         "--minimum-junction-angle",
         type=float,
         default=90.0,
         help="Required angle at degree-greater-than-2 nodes.",
     )
     parser.add_argument(
-        "--heuristic-weight",
-        type=float,
-        default=2.0,
+        "--time-window-start",
+        default=TIME_WINDOW_START,
         help=(
-            "Weighted-A* heuristic multiplier; 1 is exact A*, higher values "
-            "usually run faster but may not be strictly shortest (default: 2)."
+            "Optional inclusive local-time window start (HH:MM:SS); "
+            "requires --time-window-end."
+        ),
+    )
+    parser.add_argument(
+        "--time-window-end",
+        default=TIME_WINDOW_END,
+        help=(
+            "Optional inclusive local-time window end (HH:MM:SS); "
+            "requires --time-window-start."
         ),
     )
     args = parser.parse_args()
 
-    routes = load_rail_routes(args.routes)
-    print(f"Loaded {len(routes):,} train routes from {args.routes}.")
+    routes = load_timetable_routes(args.timetable)
+    print(f"Loaded {len(routes):,} train routes from {args.timetable}.")
+    routes = _apply_configured_time_window(
+        routes,
+        args.network_graph,
+        args.time_window_start,
+        args.time_window_end,
+    )
     assignments = assign_routes(
         routes,
         network_graph_file=args.network_graph,
         minimum_junction_angle=args.minimum_junction_angle,
-        heuristic_weight=args.heuristic_weight,
     )
     route_graphs = build_route_graphs(assignments, args.network_graph)
     write_route_graphs(route_graphs, args.output)
-    station_stops_by_train = load_route_station_stops_files(
-        args.existing_station_stops,
-        args.new_station_stops,
-    )
+    station_stops_by_train = {
+        route["train_id"]: [
+            stop["station"] for stop in route["station_stops"]
+        ]
+        for route in routes
+    }
     with Path(args.network_graph).open("rb") as handle:
         infrastructure_graph = pickle.load(handle)
     station_graph = build_station_graph(route_graphs, station_stops_by_train)

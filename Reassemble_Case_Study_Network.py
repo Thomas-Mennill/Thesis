@@ -28,6 +28,8 @@ from shapely.geometry import LineString, Point, shape
 from shapely.ops import transform
 from shapely.strtree import STRtree
 
+from Route_Construction import write_platform_assignment_map
+
 
 DEFAULT_SECTION_NAMES_FILE = "case_study_section_names.txt"
 DEFAULT_BETWEEN_STATION_FOLDER = "between_station_sections"
@@ -35,6 +37,9 @@ DEFAULT_STATION_NODES_FOLDER = "station_nodes"
 DEFAULT_OUTPUT_GRAPH = "case_study_network.gpickle"
 DEFAULT_OUTPUT_GEOJSON = "case_study_network.geojson"
 DEFAULT_OUTPUT_MAP = "case_study_network_map.html"
+DEFAULT_OUTPUT_PLATFORM_ASSIGNMENT_MAP = Path(__file__).with_name(
+    "platform_assignment_map.html"
+)
 DEFAULT_SWITCH_GEOJSON = "NL_Switches.geojson"
 DEFAULT_PLATFORM_SOURCE = "third_try_filtered_data.geojson"
 DEFAULT_PLATFORM_FALLBACK_SOURCE = "NL_Railway_Data_Signals.geojson"
@@ -750,6 +755,14 @@ def main():
         help="Interactive HTML map of the network.",
     )
     parser.add_argument(
+        "--platform-assignment-map",
+        default=DEFAULT_OUTPUT_PLATFORM_ASSIGNMENT_MAP,
+        help=(
+            "Output HTML map of edge platform assignments "
+            f"(default: {DEFAULT_OUTPUT_PLATFORM_ASSIGNMENT_MAP.name})."
+        ),
+    )
+    parser.add_argument(
         "--platform-source",
         default=DEFAULT_PLATFORM_SOURCE,
         help=(
@@ -768,12 +781,17 @@ def main():
     write_graph(graph, args.output_graph)
     write_geojson(graph, args.output_geojson)
     write_network_map(graph, args.output_map)
+    write_platform_assignment_map(
+        graph,
+        args.platform_assignment_map,
+    )
     print(f"Fragments: {graph.graph['fragment_count']:,}")
     print(f"Nodes: {graph.number_of_nodes():,}")
     print(f"Tracks: {graph.number_of_edges():,}")
     print(f"Graph: {args.output_graph}")
     print(f"GeoJSON: {args.output_geojson}")
     print(f"Map: {args.output_map}")
+    print(f"Platform assignments: {args.platform_assignment_map}")
     if graph.graph["skipped_features"]:
         print(f"Skipped: {graph.graph['skipped_features']}")
 

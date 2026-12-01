@@ -23,6 +23,7 @@ TRACK_PLATFORM_DISTANCE_M = 250
 PLATFORM_TRACK_DISTANCE_M = 50
 STATION_SEARCH_DISTANCE_M = 500
 PLATFORM_END_DISTANCE_M = 4
+PLATFORM_EDGE_DISTANCE_M = 3.5
 PLATFORM_PARALLEL_TOLERANCE_DEGREES = 30
 STATION_BOUNDARY_POINT_DISTANCE_M = 50
 MAX_STATION_PAIR_DISTANCE_M = 50_000
@@ -65,7 +66,7 @@ REMOVED_ATTRIBUTES = frozenset({
 	"source:ProRail", "source:date", "source:height", "source:height:date",
 	"source:name", "spotpass", "start_date", "subway",
 	"supervised", "toilets", "toilets:wheelchair", "tunnel", "tunnel:name",
-	"tunnel:wikipedia", "usage", "voltage", "website", "workrules", "ref",
+	"tunnel:wikipedia", "usage", "voltage", "website", "workrules",
 	"ref:DB_Netz_AG", "ref:FR:sncf:resarail", "ref:FR:uic8", "ref:ProRail",
 	"ref:ProRailID", "ref:ProRailSpoortak", "ref:bag", "ref:crs",
 })
@@ -495,14 +496,27 @@ def split_edges_at_platform_ends(graph, data, platform_station_names_by_index):
 			graph.nodes[node].setdefault("retained_for", set()).add(
 				"platform_end"
 			)
+			platform_station = (
+				metadata["platform_station"] or metadata["station"]
+			)
 			graph.nodes[node].update({
 				"nearest_station": metadata["station"],
 				"nearest_station_distance_m": metadata["station_distance"],
 				"nearest_platform": metadata["platform_id"],
 				"nearest_platform_distance_m": metadata["platform_distance"],
 			})
+			if platform_station and platform_station != "None":
+				distances = graph.nodes[node].setdefault(
+					"platform_station_distances", {}
+				)
+				previous_distance = distances.get(platform_station)
+				if (
+					previous_distance is None
+					or metadata["platform_distance"] < previous_distance
+				):
+					distances[platform_station] = metadata["platform_distance"]
 			graph.nodes[node].setdefault("platform_stations", set()).add(
-				metadata["platform_station"] or metadata["station"]
+				platform_station
 			)
 			graph.nodes[node].setdefault("platform_ids", set()).add(
 				metadata["platform_id"]
@@ -1092,6 +1106,7 @@ def unretain_graph_node(graph, node, cause):
 		return
 	attributes.pop("platform_stations", None)
 	attributes.pop("platform_ids", None)
+	attributes.pop("platform_station_distances", None)
 	attributes.pop("nearest_station", None)
 	attributes.pop("nearest_station_distance_m", None)
 	attributes.pop("nearest_platform", None)
@@ -1222,14 +1237,48 @@ def station_nodes_from_retained_platforms(graph):
 		f"[Progress] Assigning station membership to "
 		f"{graph.number_of_nodes():,} graph nodes..."
 	)
-	station_nodes = {
-		node: set(graph.nodes[node].get("platform_stations", set()))
-		for node in graph.nodes
-	}
+	station_nodes = {}
+	ambiguous_nodes = 0
+	for node, attributes in graph.nodes(data=True):
+		memberships = {
+			station
+			for station in attributes.get("platform_stations", set())
+			if station and station != "None"
+		}
+		if len(memberships) > 1:
+			distances = attributes.get("platform_station_distances", {})
+			known_distances = {
+				station: distances[station]
+				for station in memberships
+				if station in distances
+			}
+			if known_distances:
+				closest_distance = min(known_distances.values())
+				closest_stations = {
+					station
+					for station, distance in known_distances.items()
+					if math.isclose(distance, closest_distance, abs_tol=1e-6)
+				}
+				memberships = (
+					closest_stations if len(closest_stations) == 1 else set()
+				)
+			else:
+				nearest_station = attributes.get("nearest_station")
+				memberships = (
+					{nearest_station}
+					if nearest_station in memberships
+					else set()
+				)
+			if not memberships:
+				ambiguous_nodes += 1
+		station_nodes[node] = memberships
+		attributes["platform_stations"] = set(memberships)
+
 	non_station_nodes = {
 		node for node, memberships in station_nodes.items() if not memberships
 	}
 	non_station_graph = graph.subgraph(non_station_nodes)
+	ambiguous_components = 0
 	for component in nx.connected_components(non_station_graph):
 		station_endpoints = defaultdict(set)
 		for node in component:
@@ -1239,23 +1288,34 @@ def station_nodes_from_retained_platforms(graph):
 				}:
 					for station_name in station_nodes.get(neighbor, set()):
 						station_endpoints[station_name].add(neighbor)
-		for station_name, endpoints in station_endpoints.items():
-			if len(endpoints) >= 2:
-				min_x = min(node[0] for node in component)
-				max_x = max(node[0] for node in component)
-				min_y = min(node[1] for node in component)
-				max_y = max(node[1] for node in component)
-				diameter = math.hypot(
-					max_x - min_x,
-					max_y - min_y,
-				)
-				if diameter > MAX_STATION_COMPONENT_DIAMETER_M:
-					continue
-				for node in component:
-					station_nodes[node].add(station_name)
-					graph.nodes[node].setdefault(
-						"platform_stations", set()
-					).add(station_name)
+		candidate_stations = {
+			station_name
+			for station_name, endpoints in station_endpoints.items()
+			if len(endpoints) >= 2
+		}
+		if len(candidate_stations) != 1:
+			if len(candidate_stations) > 1:
+				ambiguous_components += 1
+			continue
+		min_x = min(node[0] for node in component)
+		max_x = max(node[0] for node in component)
+		min_y = min(node[1] for node in component)
+		max_y = max(node[1] for node in component)
+		diameter = math.hypot(max_x - min_x, max_y - min_y)
+		if diameter > MAX_STATION_COMPONENT_DIAMETER_M:
+			continue
+		station_name = next(iter(candidate_stations))
+		for node in component:
+			station_nodes[node].add(station_name)
+			graph.nodes[node].setdefault(
+				"platform_stations", set()
+			).add(station_name)
+	if ambiguous_nodes or ambiguous_components:
+		print(
+			f"[Warning] Left {ambiguous_nodes:,} ambiguous retained nodes and "
+			f"{ambiguous_components:,} components with multiple candidate "
+			"stations unassigned."
+		)
 	print(f"[Progress] Assigned station membership to {len(station_nodes):,} nodes.")
 	return station_nodes
 
@@ -1304,42 +1364,101 @@ def station_nodes_from_platforms(graph, data, platform_station_names_by_index):
 
 
 def assign_station_edges(graph, station_nodes, data=None, platform_station_names_by_index=None,):
-	"""Assign station edges and annotate edges running beside one platform."""
+	"""Assign station membership and platform numbers to redefined edges."""
 	platforms_by_station = defaultdict(list)
 	if data is not None and platform_station_names_by_index is not None:
 		for index, platform in data[data["railway"].eq("platform")].iterrows():
 			station_name = platform_station_names_by_index.get(index)
 			if not station_name or station_name == "None":
 				continue
-			number = (
-				platform.get("local_ref")
-				or platform.get("ref")
-				or platform.get("name")
-			)
-			if number is None or str(number).strip().lower() == "nan":
+			platform_geometry = platform.geometry
+			if platform_geometry is None or platform_geometry.is_empty:
+				continue
+			number = None
+			for column in ("local_ref", "ref", "name"):
+				value = platform.get(column)
+				if (
+					value is not None
+					and str(value).strip().casefold() not in {"", "nan", "none"}
+				):
+					number = str(value).strip()
+					break
+			if number is None:
 				number = str(len(platforms_by_station[station_name]) + 1)
 			platforms_by_station[station_name].append((
-				platform.geometry,
-				str(number).strip(),
+				platform_geometry,
+				str(number),
+				platform_geometry.buffer(PLATFORM_EDGE_DISTANCE_M),
 			))
 
+	assigned_platform_edges = 0
 	for first, second, edge_data in graph.edges(data=True):
 		common_stations = (
 			station_nodes.get(first, set())
 			& station_nodes.get(second, set())
 		)
-		edge_data["station"] = next(iter(common_stations), "None")
+		station_name = (
+			next(iter(common_stations))
+			if len(common_stations) == 1
+			else None
+		)
+		edge_data["station"] = station_name or "None"
 		edge_data.pop("platform_number", None)
-		if len(common_stations) != 1:
+		coordinates = edge_data.get("geometry", [])
+		if len(coordinates) < 2:
 			continue
-		station_name = next(iter(common_stations))
-		edge_geometry = LineString(edge_data.get("geometry", []))
-		nearby_platforms = [
-			number for platform, number in platforms_by_station[station_name]
-			if edge_geometry.distance(platform) <= PLATFORM_END_DISTANCE_M
+		edge_geometry = LineString(coordinates)
+		matching_platforms = [
+			(platform_station, platform, number)
+			for platform_station, platform_entries
+			in platforms_by_station.items()
+			if station_name is None or platform_station == station_name
+			for platform, number, platform_buffer in platform_entries
+			if platform_buffer.covers(edge_geometry)
 		]
-		if nearby_platforms:
-			edge_data["platform_number"] = nearby_platforms[0]
+		matching_stations = {
+			platform_station
+			for platform_station, _platform, _number in matching_platforms
+		}
+		if station_name is None and len(matching_stations) == 1:
+			station_name = next(iter(matching_stations))
+			edge_data["station"] = station_name
+		if station_name not in matching_stations:
+			continue
+		platform, number = min(
+			(
+				(platform, number)
+				for platform_station, platform, number in matching_platforms
+				if platform_station == station_name
+			),
+			key=lambda match: (
+				edge_geometry.distance(match[0]),
+				match[1],
+			)
+		)
+		edge_data["platform_number"] = number
+		assigned_platform_edges += 1
+
+	stations = {
+		station
+		for memberships in station_nodes.values()
+		for station in memberships
+	}
+	stations_with_platform_edges = {
+		edge_data["station"]
+		for _, _, edge_data in graph.edges(data=True)
+		if edge_data.get("platform_number") is not None
+	}
+	unassigned_stations = sorted(stations - stations_with_platform_edges)
+	print(
+		f"[Progress] Assigned platform numbers to "
+		f"{assigned_platform_edges:,} track edges."
+	)
+	if unassigned_stations:
+		print(
+			"[Warning] No platform-numbered track edges found for station(s): "
+			+ ", ".join(unassigned_stations)
+		)
 
 
 def connected_station_names(graph, nodes, station_nodes):

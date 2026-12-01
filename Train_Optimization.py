@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 
-EventKey: TypeAlias = tuple[int, int, str, bool, str, int, int]
+EventKey: TypeAlias = tuple[int, int, str, bool, str, int, str]
 
 
 def time_to_seconds(value):
@@ -52,14 +52,11 @@ def time_to_seconds(value):
 
 
 def load_train_schedule(csv_file):
-	"""Load a three-column-per-train schedule into a tidy DataFrame.
+	"""Load route blocks into a tidy schedule DataFrame.
 
-	Each train occupies three columns: event, station, and time. The train ID
-	is in the first row of the station column; subsequent rows contain arrival
-	and departure events. Numeric endpoint values are node IDs; other values
-	remain station names. The returned DataFrame has one row per event with
-	``train_id``, ``event``, ``station``, ``endpoint_type``, ``node_id``, and
-	``time`` columns.
+	Route blocks may contain event, station, time, and platform columns. Older
+	three- and four-column schedule formats remain supported. Numeric endpoint
+	values are node IDs; other values remain station names.
 	"""
 	schedule = pd.read_csv(
 		csv_file,
@@ -67,32 +64,66 @@ def load_train_schedule(csv_file):
 		dtype=str,
 		keep_default_na=False,
 	)
-	non_empty_columns = (
-		schedule.iloc[1:].astype(str).to_numpy() != ""
-	).any(axis=0)
-	schedule = schedule.iloc[:, non_empty_columns]
 	schedule_values = schedule.to_numpy(dtype=str)
 
-	group_width = 3
-	if schedule.shape[1] % 4 == 0:
-		group_width = 4
-	elif schedule.shape[1] % 3 != 0:
-		raise ValueError(
-			"The schedule CSV must contain groups of three or four columns"
-		)
+	route_blocks = []
+	for time_column, header in enumerate(schedule_values[0]):
+		if (
+			header.strip().casefold() == "time"
+			and time_column >= 2
+			and time_column + 1 < schedule.shape[1]
+			and schedule_values[0, time_column + 1].strip().casefold()
+			== "platform"
+		):
+			station_column = time_column - 1
+			train_id = schedule_values[0, station_column].strip()
+			if train_id:
+				route_blocks.append(
+					(train_id, time_column - 2, station_column, time_column, time_column)
+				)
 
-	stops = []
-
-	for event_column in range(0, schedule.shape[1], group_width):
-		station_column = event_column + 1
-		time_column = event_column + 2
-		latest_time_column = event_column + 3 if group_width == 4 else time_column
-		train_id = schedule_values[0, station_column].strip()
-		if not train_id:
+	if not route_blocks:
+		non_empty_columns = (
+			schedule.iloc[1:].astype(str).to_numpy() != ""
+		).any(axis=0)
+		schedule = schedule.iloc[:, non_empty_columns]
+		schedule_values = schedule.to_numpy(dtype=str)
+		group_width = 3
+		if schedule.shape[1] % 4 == 0:
+			group_width = 4
+		elif schedule.shape[1] % 3 != 0:
 			raise ValueError(
-				f"Missing train ID in row 1, column {station_column + 1}"
+				"The schedule CSV must contain groups of three or four columns"
+			)
+		for event_column in range(0, schedule.shape[1], group_width):
+			station_column = event_column + 1
+			time_column = event_column + 2
+			latest_time_column = (
+				event_column + 3 if group_width == 4 else time_column
+			)
+			train_id = schedule_values[0, station_column].strip()
+			if not train_id:
+				raise ValueError(
+					f"Missing train ID in row 1, column {station_column + 1}"
+				)
+			route_blocks.append(
+				(
+					train_id,
+					event_column,
+					station_column,
+					time_column,
+					latest_time_column,
+				)
 			)
 
+	stops = []
+	for (
+		train_id,
+		event_column,
+		station_column,
+		time_column,
+		latest_time_column,
+	) in route_blocks:
 		for row in range(1, schedule.shape[0]):
 			event = schedule_values[row, event_column].strip()
 			station = schedule_values[row, station_column].strip()
@@ -1983,7 +2014,12 @@ def populate_rho(
 			return " ".join(str(value).split()).casefold()
 
 		for route_id, service_id in service_by_route.items():
-			graph = route_graphs.get(route_id, route_graphs.get(int(route_id)))
+			graph = route_graphs.get(route_id)
+			if graph is None:
+				try:
+					graph = route_graphs.get(int(route_id))
+				except (TypeError, ValueError):
+					graph = None
 			if graph is None:
 				continue
 			stations = set()
@@ -3254,7 +3290,7 @@ class event:
 			bool(self.is_initial),
 			str(self.train_type),
 			int(self.initial_time or 0),
-			int(self.route_id),
+			str(self.route_id),
 		)
 
 if __name__ == "__main__":
