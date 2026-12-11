@@ -11,18 +11,17 @@ import folium
 from shapely.geometry import LineString, Point, box
 
 import Split_Network_Into_Sections_Experimental as splitter
+from project_paths import OUTPUT_ROUTE_DIAGNOSTICS_DIR, SPECIFIC_MAPS_DIR
 
 
 FIRST_STATION = "Amsterdam Centraal"
 SECOND_STATION = "Amsterdam Muiderpoort"
 MAX_DISTANCE_M = splitter.MAX_STATION_PAIR_DISTANCE_M
-TEST_OUTPUT_FOLDER = Path("test_amsterdam_muiderpoort_routes")
-TEST_MAP_OUTPUT = TEST_OUTPUT_FOLDER / (
+TEST_OUTPUT_FOLDER = OUTPUT_ROUTE_DIAGNOSTICS_DIR / "amsterdam_muiderpoort"
+TEST_MAP_OUTPUT = SPECIFIC_MAPS_DIR / (
 	"all_amsterdam_centraal_muiderpoort_routes.html"
 )
-STUCK_MAP_OUTPUT = TEST_OUTPUT_FOLDER / (
-	"unconnected_anchor_paths.html"
-)
+STUCK_MAP_OUTPUT = SPECIFIC_MAPS_DIR / "unconnected_anchor_paths.html"
 DIAGNOSTIC_EDGE_IDS = {285853, 297481, 258470}
 DIAGNOSTIC_JUNCTION = (122835.084, 487748.461)
 DIAGNOSTIC_NODE_TOLERANCE_M = 0.01
@@ -243,6 +242,7 @@ def route_diagnostics(graph, station_nodes):
 		count_path_reasons(stuck_paths).items()
 	):
 		print(f"  {reason}: {count:,}")
+	TEST_MAP_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 	splitter.clear_output_directory(str(TEST_OUTPUT_FOLDER))
 	write_unconnected_map(graph, stuck_paths)
 	write_combined_map(

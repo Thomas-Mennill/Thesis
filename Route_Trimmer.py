@@ -13,6 +13,13 @@ from pyproj import Transformer
 from shapely.geometry import LineString, MultiLineString, Point
 from shapely.ops import transform, linemerge
 
+from project_paths import (
+    IMAGES_DIR,
+    INPUT_NETWORK_DIR,
+    INTERNAL_NETWORK_DIR,
+    OUTPUT_NETWORK_PREPROCESSING_DIR,
+)
+
 
 """
 # Read Geojson
@@ -333,7 +340,11 @@ def display_station_graph_on_osm(station_graph, station_node_lookup, output_path
         plt.close(figure)
 
 
-def build_station_connection_graph_and_write_geojsons(railways_path="NL_Railway_Data_Signals.geojson", output_dir="station_edge_geojsons", display_graph=True,):
+def build_station_connection_graph_and_write_geojsons(
+    railways_path=INPUT_NETWORK_DIR / "NL_Railway_Data_Signals.geojson",
+    output_dir=OUTPUT_NETWORK_PREPROCESSING_DIR / "station_edge_geojsons",
+    display_graph=True,
+):
     """Build a raw railway graph and derive a station graph by traversing each station's raw branches until the next station is reached.
 
     This produces one edge per adjacent station pair, with the geometry and intermediate raw-node data stored as edge attributes so the full railway path can later be reconstructed as a route.
@@ -471,20 +482,29 @@ def build_station_connection_graph_and_write_geojsons(railways_path="NL_Railway_
     print(f"[Progress] Created station graph with {len(written_edge_names)} adjacent-station edges in {output_dir}")
     print(f"[Summary] Station graph nodes: {station_graph.number_of_nodes()} | edges: {station_graph.number_of_edges()}")
 
-    graph_path = os.path.join(output_dir, "station_graph.pkl")
+    graph_path = INTERNAL_NETWORK_DIR / "station_graph.gpickle"
+    graph_path.parent.mkdir(parents=True, exist_ok=True)
     with open(graph_path, "wb") as graph_file:
         pickle.dump(station_graph, graph_file)
     print(f"[Progress] Saved station graph to {graph_path}")
 
     if display_graph:
+        image_path = (
+            IMAGES_DIR / "network_preprocessing" / "station_graph_osm.png"
+        )
+        image_path.parent.mkdir(parents=True, exist_ok=True)
         display_station_graph_on_osm(
             station_graph,
             station_node_lookup,
-            output_path=os.path.join(output_dir, "station_graph_osm.png"),
+            output_path=image_path,
         )
 
     return station_graph
 
 
 if __name__ == "__main__":
-    build_station_connection_graph_and_write_geojsons(output_dir="station_edge_geojsons_final")
+    build_station_connection_graph_and_write_geojsons(
+        output_dir=(
+            OUTPUT_NETWORK_PREPROCESSING_DIR / "station_edge_geojsons_final"
+        )
+    )

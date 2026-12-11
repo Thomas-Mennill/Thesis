@@ -5,7 +5,9 @@ import scipy.interpolate as interp
 import matplotlib.pyplot as plt
 import geopandas as gpd
 import gpxpy
+from pathlib import Path
 
+HAKU_INPUT_DIR = Path(__file__).resolve().parent / "inputs" / "haku_calculator"
 
 routes = [
     "Paris_Bordeaux"
@@ -232,14 +234,15 @@ def calculate_route_data(file_name):
 
     station_stop = False
 
-    if "_" in file_name:
-        token = file_name.split("_", 1)[1].removesuffix(".gpx")
+    file_path = Path(file_name)
+    if "_" in file_path.name:
+        token = file_path.name.split("_", 1)[1].removesuffix(".gpx")
         station_stop = (token in station_stops)
     else:
         return "Error: file name incorrectly formatted"
 
     # Read GPX
-    with open(file_name, "r") as f:
+    with file_path.open("r") as f:
         gpx = gpxpy.parse(f)
 
     data = []
@@ -503,7 +506,7 @@ last_S = []
 last_brake_limits = []
 
 for route in routes:
-    file_name = f"{route}.gpx"
+    file_name = HAKU_INPUT_DIR / f"{route}.gpx"
     t, x, v, c_a, x_a, c_f, x_f, S, alphas_uniform, radii_of_curvature, speed_limits, brake_limits = calculate_route_data(file_name)
     times.extend(t)
     positions.extend(x)

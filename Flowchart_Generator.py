@@ -1,5 +1,7 @@
 from graphviz import Digraph
 
+from project_paths import STALE_FILES_DIR
+
 methodology_graph = Digraph("methodology", format="pdf")
 
 methodology_graph.attr(
@@ -261,4 +263,8 @@ methodology_graph.edge("running_time_results", "optimization_model")
 methodology_graph.edge("optimization_constraints", "optimization_model")
 methodology_graph.edge("optimization_model", "optimized_timetable")
 
-methodology_graph.render("methodology_flowchart", cleanup=True)
+STALE_FILES_DIR.mkdir(parents=True, exist_ok=True)
+methodology_graph.render(
+    str(STALE_FILES_DIR / "methodology_flowchart"),
+    cleanup=True,
+)

@@ -12,12 +12,22 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 
 
-INPUT_FILE = "NL_Railway_Data_Signals.geojson"
-OUTPUT_FILTERED_DATA = "third_try_filtered_data.geojson"
-OUTPUT_NON_TRACK_DATA = "third_try_non_track_data.geojson"
-OUTPUT_COMPONENT_FOLDER = "between_station_sections"
-OUTPUT_STATION_FOLDER = "station_nodes"
-OUTPUT_NETWORK_MAP = "redefined_network_map.html"
+from project_paths import (
+    INPUT_NETWORK_DIR,
+    MAPS_DIR,
+    OUTPUT_NETWORK_SPLIT_DIR,
+    cleanup_stale_output_files,
+    clear_generated_output_directory,
+    ensure_parent_directory,
+)
+
+
+INPUT_FILE = INPUT_NETWORK_DIR / "NL_Railway_Data_Signals.geojson"
+OUTPUT_FILTERED_DATA = OUTPUT_NETWORK_SPLIT_DIR / "third_try_filtered_data.geojson"
+OUTPUT_NON_TRACK_DATA = OUTPUT_NETWORK_SPLIT_DIR / "third_try_non_track_data.geojson"
+OUTPUT_COMPONENT_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "between_station_sections"
+OUTPUT_STATION_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "station_nodes"
+OUTPUT_NETWORK_MAP = MAPS_DIR / "redefined_network_map.html"
 PROJECTED_CRS = "EPSG:28992"
 TRACK_PLATFORM_DISTANCE_M = 250
 PLATFORM_TRACK_DISTANCE_M = 50
@@ -1912,23 +1922,13 @@ def geojson_attribute_properties(attributes):
 
 
 def clear_output_directory(output_folder):
-	"""Delete old files in an output directory, reporting locked files."""
-	os.makedirs(output_folder, exist_ok=True)
-	for filename in os.listdir(output_folder):
-		path = os.path.join(output_folder, filename)
-		if not os.path.isfile(path):
-			continue
-		try:
-			os.remove(path)
-		except PermissionError:
-			print(
-				f"[Progress] Could not delete locked output file {path!r}; "
-				"new output will use a fallback filename."
-			)
+	"""Clear all generated files from an output directory."""
+	clear_generated_output_directory(output_folder)
 
 
 def write_geojson_with_fallback(data, output_file):
 	"""Write GeoJSON atomically, using a fallback if the target is locked."""
+	output_file = ensure_parent_directory(output_file)
 	output_path = os.path.abspath(output_file)
 	output_directory = os.path.dirname(output_path) or os.curdir
 	file_descriptor, temporary_file = tempfile.mkstemp(
@@ -2072,7 +2072,7 @@ def write_redefined_network_map(graph, output_file=OUTPUT_NETWORK_MAP):
 		[bounds[1], bounds[0]],
 		[bounds[3], bounds[2]],
 	])
-	network_map.save(output_file)
+	network_map.save(ensure_parent_directory(output_file))
 	return output_file
 
 
@@ -2377,6 +2377,15 @@ def build_graph(input_file=INPUT_FILE):
 		raise ValueError(f"No features found in {input_file}")
 	if data.crs is None:
 		raise ValueError("Input GeoJSON has no CRS")
+	cleanup_stale_output_files(
+		(
+			(OUTPUT_NETWORK_SPLIT_DIR, "third_try_filtered_data*.geojson"),
+			(OUTPUT_NETWORK_SPLIT_DIR, "third_try_non_track_data*.geojson"),
+			(MAPS_DIR, "redefined_network_map*.html"),
+		)
+	)
+	clear_output_directory(OUTPUT_COMPONENT_FOLDER)
+	clear_output_directory(OUTPUT_STATION_FOLDER)
 	print(f"[Progress] Loaded {len(data):,} input features.")
 
 	filtered_data = filter_input_features(data)

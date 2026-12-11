@@ -3,6 +3,12 @@ import json
 import time
 import requests
 
+from project_paths import (
+    OUTPUT_SCHEDULE_IMPORT_DIR,
+    cleanup_stale_output_files,
+    ensure_parent_directory,
+)
+
 # 1. Setup Configuration
 API_KEY = "524af9b154c946308a6b61f45be6c6ce"  # Replace with your actual key
 STATIONS_LIST = ["DT", "ASD"]  # Delft and Amsterdam Centraal
@@ -94,7 +100,13 @@ if __name__ == "__main__":
         time.sleep(0.2)
 
     # Save to a structured file
-    with open("ns_24h_schedule.json", "w", encoding="utf-8") as f:
+    cleanup_stale_output_files(
+        ((OUTPUT_SCHEDULE_IMPORT_DIR, "ns_24h_schedule.json"),)
+    )
+    output_path = ensure_parent_directory(
+        OUTPUT_SCHEDULE_IMPORT_DIR / "ns_24h_schedule.json"
+    )
+    with output_path.open("w", encoding="utf-8") as f:
         json.dump(master_schedule, f, indent=4, ensure_ascii=False)
 
-    print("\nProcessing Complete! File saved as 'ns_24h_schedule.json'")
+    print(f"\nProcessing Complete! File saved as '{output_path}'")

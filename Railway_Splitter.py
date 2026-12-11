@@ -17,6 +17,12 @@ import networkx as nx
 from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 
+from project_paths import (
+	INPUT_NETWORK_DIR,
+	OUTPUT_NETWORK_SPLIT_DIR,
+	cleanup_stale_output_files,
+)
+
 
 PROJECTED_CRS = "EPSG:28992"
 DEFAULT_NODE_TOLERANCE_M = 0.5
@@ -256,6 +262,7 @@ def split_file(input_file, output_segments, output_switches, switch_tolerance=DE
 	segment_features, switch_features = _geojson_features(segments, switches)
 	for path, features in ((output_segments, segment_features),
 						   (output_switches, switch_features)):
+		Path(path).parent.mkdir(parents=True, exist_ok=True)
 		output = gpd.GeoDataFrame.from_features(features, crs=PROJECTED_CRS)
 		output.to_crs("EPSG:4326").to_file(path, driver="GeoJSON")
 	return segments, switches
@@ -263,13 +270,34 @@ def split_file(input_file, output_segments, output_switches, switch_tolerance=DE
 
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("input_file", default="railway_network_with_switches.geojson",
-					nargs="?")
-	parser.add_argument("--output-segments", default="railway_segments.geojson")
-	parser.add_argument("--output-switches", default="railway_switches.geojson")
+	parser.add_argument(
+		"input_file",
+		default=INPUT_NETWORK_DIR / "railway_network_with_switches.geojson",
+		nargs="?",
+	)
+	parser.add_argument(
+		"--output-segments",
+		default=OUTPUT_NETWORK_SPLIT_DIR / "railway_segments.geojson",
+	)
+	parser.add_argument(
+		"--output-switches",
+		default=OUTPUT_NETWORK_SPLIT_DIR / "railway_switches.geojson",
+	)
 	parser.add_argument("--switch-tolerance", type=float,
 						default=DEFAULT_SWITCH_TOLERANCE_M)
 	args = parser.parse_args()
+	cleanup_stale_output_files(
+		(
+			(
+				OUTPUT_NETWORK_SPLIT_DIR,
+				"railway_segments*.geojson",
+			),
+			(
+				OUTPUT_NETWORK_SPLIT_DIR,
+				"railway_switches*.geojson",
+			),
+		),
+	)
 	split_file(args.input_file, args.output_segments, args.output_switches,
 			   args.switch_tolerance)
 

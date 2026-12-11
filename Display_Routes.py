@@ -10,13 +10,18 @@ from pathlib import Path
 import networkx as nx
 
 from Reassemble_Case_Study_Network import write_geojson, write_network_map
+from project_paths import (
+    INTERNAL_ROUTES_DIR,
+    MAPS_DIR,
+    OUTPUTS_DIR,
+)
 
 
-DEFAULT_ROUTE_GRAPHS = "case_study_route_graphs.pkl"
-DEFAULT_OUTPUT_GRAPH = "case_study_routes_network.gpickle"
-DEFAULT_OUTPUT_GEOJSON = "case_study_routes_network.geojson"
-DEFAULT_OUTPUT_MAP = "case_study_routes_network_map.html"
-DEFAULT_OUTPUT_MAP_NO_NODES = "case_study_routes_network_map_no_nodes.html"
+DEFAULT_ROUTE_GRAPHS = INTERNAL_ROUTES_DIR / "case_study_route_graphs.pkl"
+DEFAULT_OUTPUT_GRAPH = INTERNAL_ROUTES_DIR / "case_study_routes_network.gpickle"
+DEFAULT_OUTPUT_GEOJSON = OUTPUTS_DIR / "route_visualization" / "case_study_routes_network.geojson"
+DEFAULT_OUTPUT_MAP = MAPS_DIR / "case_study_routes_network_map.html"
+DEFAULT_OUTPUT_MAP_NO_NODES = MAPS_DIR / "case_study_routes_network_map_no_nodes.html"
 
 
 def load_route_graphs(route_graph_file=DEFAULT_ROUTE_GRAPHS):
@@ -117,7 +122,9 @@ def write_used_routes_network(route_graph_file=DEFAULT_ROUTE_GRAPHS, output_grap
     """Create all outputs for the union of tracks used by any route."""
     route_graphs = load_route_graphs(route_graph_file)
     network = build_used_routes_network(route_graphs)
-    with Path(output_graph).open("wb") as handle:
+    output_graph = Path(output_graph)
+    output_graph.parent.mkdir(parents=True, exist_ok=True)
+    with output_graph.open("wb") as handle:
         pickle.dump(network, handle, protocol=pickle.HIGHEST_PROTOCOL)
     write_geojson(network, output_geojson)
     write_network_map(network, output_map, color_by_speed=True)

@@ -10,6 +10,7 @@ from collections import Counter, defaultdict, deque
 import geopandas as gpd
 import folium
 import networkx as nx
+import pandas as pd
 from branca.element import Element
 from shapely.geometry import (
 	LineString,
@@ -21,32 +22,46 @@ from shapely.geometry import (
 from shapely.ops import nearest_points, unary_union
 from shapely.strtree import STRtree
 
+from project_paths import (
+    INPUT_NETWORK_DIR,
+    MAPS_DIR,
+    OUTPUT_NETWORK_SPLIT_DIR,
+    cleanup_stale_output_files,
+    clear_generated_output_directory,
+    ensure_parent_directory,
+)
 
-INPUT_FILE = "NL_Railway_Data_Signals.geojson"
-OUTPUT_FILTERED_DATA = "third_try_filtered_data.geojson"
-OUTPUT_NON_TRACK_DATA = "third_try_non_track_data.geojson"
-OUTPUT_COMPONENT_FOLDER = "between_station_sections"
-OUTPUT_STATION_FOLDER = "station_nodes"
-OUTPUT_NETWORK_MAP = "redefined_network_map.html"
-OUTPUT_PLATFORM_ENDPOINT_DIAGNOSTIC_MAP = (
+INPUT_FILE = INPUT_NETWORK_DIR / "NL_Railway_Data_Signals.geojson"
+SPEED_LIMIT_SOURCE_FILE = INPUT_NETWORK_DIR / "NL_Railway_Data_2.geojson"
+OUTPUT_FILTERED_DATA = OUTPUT_NETWORK_SPLIT_DIR / "third_try_filtered_data.geojson"
+OUTPUT_NON_TRACK_DATA = OUTPUT_NETWORK_SPLIT_DIR / "third_try_non_track_data.geojson"
+OUTPUT_COMPONENT_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "between_station_sections"
+OUTPUT_STATION_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "station_nodes"
+OUTPUT_NETWORK_MAP = MAPS_DIR / "redefined_network_map.html"
+OUTPUT_PLATFORM_ENDPOINT_DIAGNOSTIC_MAP = MAPS_DIR / (
 	"platform_endpoint_diagnostic_map.html"
 )
 OUTPUT_STATION_BOUNDARY_ORIGIN_DIAGNOSTIC_MAP = (
-	"station_boundary_origin_diagnostic_map.html"
+	MAPS_DIR / "station_boundary_origin_diagnostic_map.html"
 )
 OUTPUT_STATION_BOUNDARY_GEOMETRY_POINTS_MAP = (
-	"station_boundary_geometry_points_map.html"
+	MAPS_DIR / "station_boundary_geometry_points_map.html"
 )
 PROJECTED_CRS = "EPSG:28992"
 TRACK_LOCATION_DISTANCE_M = 10
 STATION_SEARCH_DISTANCE_M = 500
 PLATFORM_END_DISTANCE_M = 4
 PLATFORM_END_CANDIDATE_DISTANCE_M = 4
-MAX_PLATFORM_CORNER_DISTANCE_M = 6
+MAX_PLATFORM_END_CORNER_DISTANCE_M = 6
+PLATFORM_TRACK_ASSIGNMENT_DISTANCE_M = 4
 PLATFORM_CORNERS_PER_PLATFORM = 2
+# CASE-STUDY CUSTOM RULE: Remove these incorrect Amsterdam Centraal platform
+# components from the input station geometry.
 CUSTOM_PLATFORM_COMPONENT_DELETIONS = (
 	("Amsterdam Centraal", "2b", (2, 3)),
 )
+# CASE-STUDY CUSTOM RULE: These station/platform pairs need a non-default
+# number of platform corner points to preserve their track geometry.
 PLATFORM_CORNER_COUNT_EXCEPTIONS = {
 	("utrecht centraal", "12"): 3,
 	("elst", "1"): 4,
@@ -196,7 +211,7 @@ def platform_polygon_indexes_to_remove(data, tracks):
 			for vertex in vertices:
 				candidate_indexes = track_tree.query(
 					vertex.buffer(
-						MAX_PLATFORM_CORNER_DISTANCE_M
+						MAX_PLATFORM_END_CORNER_DISTANCE_M
 					).envelope,
 					predicate="intersects",
 				)
@@ -206,7 +221,7 @@ def platform_polygon_indexes_to_remove(data, tracks):
 						vertex.distance(
 							track_geometries[candidate_index]
 						)
-						<= MAX_PLATFORM_CORNER_DISTANCE_M
+						<= MAX_PLATFORM_END_CORNER_DISTANCE_M
 					):
 						has_adjacent_track = True
 						break
@@ -526,6 +541,166 @@ def remove_utrecht_platform_source_row(data, platform_station_names_by_index):
 		"(platform number 4)."
 	)
 	return filtered
+
+
+def _source_feature_id(row):
+	for key in ("@id", "id"):
+		value = row.get(key)
+		if value is None or pd.isna(value):
+			continue
+		value = str(value).strip()
+		if value:
+			return value
+	return None
+
+
+def _is_missing_source_value(value):
+	if value is None:
+		return True
+	try:
+		missing = pd.isna(value)
+	except (TypeError, ValueError):
+		missing = False
+	if not hasattr(missing, "__len__") and bool(missing):
+		return True
+	return isinstance(value, str) and not value.strip()
+
+
+def supplement_platform_features(
+	data,
+	platform_source,
+	source_name=SPEED_LIMIT_SOURCE_FILE,
+):
+	"""Prefer fallback platform geometry and add platform IDs absent in data."""
+	if data.crs is None or platform_source.crs is None:
+		raise ValueError("Both platform source datasets must define a CRS")
+	if platform_source.crs != data.crs:
+		platform_source = platform_source.to_crs(data.crs)
+
+	enriched = data.copy()
+	for column in platform_source.columns:
+		if column not in enriched.columns:
+			enriched[column] = None
+	if "platform_source_dataset" not in enriched.columns:
+		enriched["platform_source_dataset"] = None
+	primary_platform_indices = {}
+	for index, row in enriched.iterrows():
+		if str(row.get("railway", "")).strip().casefold() != "platform":
+			continue
+		feature_id = _source_feature_id(row)
+		if feature_id is not None:
+			primary_platform_indices.setdefault(feature_id, []).append(index)
+
+	added_rows = []
+	updated_count = 0
+	for _, fallback_row in platform_source.iterrows():
+		if (
+			str(fallback_row.get("railway", "")).strip().casefold()
+			!= "platform"
+		):
+			continue
+		feature_id = _source_feature_id(fallback_row)
+		if feature_id is None:
+			continue
+
+		primary_indices = primary_platform_indices.get(feature_id)
+		if not primary_indices:
+			new_row = fallback_row.copy()
+			new_row["platform_source_dataset"] = str(source_name)
+			added_rows.append(new_row)
+			primary_platform_indices[feature_id] = []
+			continue
+
+		for index in primary_indices:
+			enriched.at[index, "geometry"] = fallback_row.geometry
+			for column, value in fallback_row.items():
+				if column == "geometry":
+					continue
+				if _is_missing_source_value(enriched.at[index, column]):
+					if (
+						isinstance(value, str)
+						and not pd.api.types.is_object_dtype(
+							enriched[column].dtype
+						)
+						and not pd.api.types.is_string_dtype(
+							enriched[column].dtype
+						)
+					):
+						enriched[column] = enriched[column].astype(object)
+					enriched.at[index, column] = value
+			enriched.at[index, "platform_source_dataset"] = str(source_name)
+		updated_count += 1
+
+	if added_rows:
+		enriched = gpd.GeoDataFrame(
+			pd.concat(
+				[enriched, pd.DataFrame(added_rows)],
+				ignore_index=True,
+				sort=False,
+			),
+			geometry="geometry",
+			crs=data.crs,
+		)
+	return enriched, updated_count, len(added_rows)
+
+
+def supplement_missing_speed_limits(
+	data,
+	speed_limit_source,
+	source_name=SPEED_LIMIT_SOURCE_FILE,
+):
+	"""Fill missing source speed tags by matching stable OSM feature IDs."""
+	feature_ids_needing_speed = set()
+	for _, row in data.iterrows():
+		speed_limit = row.get("maxspeed")
+		if (
+			speed_limit is not None
+			and not pd.isna(speed_limit)
+			and str(speed_limit).strip()
+		):
+			continue
+		feature_id = _source_feature_id(row)
+		if feature_id is not None:
+			feature_ids_needing_speed.add(feature_id)
+	supplemental_speed_by_id = {}
+	for _, row in speed_limit_source.iterrows():
+		feature_id = _source_feature_id(row)
+		if feature_id not in feature_ids_needing_speed:
+			continue
+		speed_limit = row.get("maxspeed")
+		if speed_limit is None or pd.isna(speed_limit) or not str(speed_limit).strip():
+			continue
+		speed_limit = str(speed_limit).strip()
+		previous = supplemental_speed_by_id.get(feature_id)
+		if previous is not None and previous != speed_limit:
+			raise ValueError(
+				f"Conflicting supplemental maxspeed values for "
+				f"{feature_id!r}: {previous!r} and {speed_limit!r}"
+			)
+		supplemental_speed_by_id[feature_id] = speed_limit
+
+	enriched = data.copy()
+	if "maxspeed" not in enriched.columns:
+		enriched["maxspeed"] = None
+	if "maxspeed_source_dataset" not in enriched.columns:
+		enriched["maxspeed_source_dataset"] = None
+	for index, row in enriched.iterrows():
+		current_speed = row.get("maxspeed")
+		if (
+			current_speed is not None
+			and not pd.isna(current_speed)
+			and str(current_speed).strip()
+		):
+			continue
+		feature_id = _source_feature_id(row)
+		if feature_id is None:
+			continue
+		supplemental_speed = supplemental_speed_by_id.get(feature_id)
+		if supplemental_speed is None:
+			continue
+		enriched.at[index, "maxspeed"] = supplemental_speed
+		enriched.at[index, "maxspeed_source_dataset"] = str(source_name)
+	return enriched
 
 
 def remove_custom_platform_components(data, platform_station_names_by_index):
@@ -1164,7 +1339,7 @@ def polygon_exterior_corners(
 				track_geometries[nearest_track_index],
 			)[1]
 			track_distance = point.distance(track_point)
-			if track_distance > MAX_PLATFORM_CORNER_DISTANCE_M:
+			if track_distance > MAX_PLATFORM_END_CORNER_DISTANCE_M:
 				continue
 			nearby_vertex_indexes = competitor_tree.query(
 				track_point.buffer(track_distance).envelope
@@ -1814,7 +1989,8 @@ def mark_platform_end_nodes(
 					candidate_point = Point(candidate_node)
 					corner_distance = corner.distance(candidate_point)
 					if (
-						corner_distance > MAX_PLATFORM_CORNER_DISTANCE_M
+						corner_distance
+						> MAX_PLATFORM_END_CORNER_DISTANCE_M
 					):
 						statuses[corner_index] = "corner_distance"
 						continue
@@ -2729,7 +2905,7 @@ def platform_boundary_length_near_edge(platform_geometry, edge_geometry):
 			boundary_segment = LineString([first, second])
 			if (
 				edge_geometry.distance(boundary_segment)
-				<= MAX_PLATFORM_CORNER_DISTANCE_M
+				<= PLATFORM_TRACK_ASSIGNMENT_DISTANCE_M
 			):
 				total_length += Point(first).distance(Point(second))
 	return total_length
@@ -3646,7 +3822,7 @@ def write_station_boundary_geometry_points_map(
 		[bounds[1], bounds[0]],
 		[bounds[3], bounds[2]],
 	])
-	network_map.save(output_file)
+	network_map.save(ensure_parent_directory(output_file))
 	print(
 		f"[Progress] Wrote {len(points_map_data):,} edge geometry points "
 		f"and {len(search_line_map_data):,} search lines to {output_file}."
@@ -4033,23 +4209,13 @@ def geojson_attribute_properties(attributes):
 
 
 def clear_output_directory(output_folder):
-	"""Delete old files in an output directory, reporting locked files."""
-	os.makedirs(output_folder, exist_ok=True)
-	for filename in os.listdir(output_folder):
-		path = os.path.join(output_folder, filename)
-		if not os.path.isfile(path):
-			continue
-		try:
-			os.remove(path)
-		except PermissionError:
-			print(
-				f"[Progress] Could not delete locked output file {path!r}; "
-				"new output will use a fallback filename."
-			)
+	"""Clear all generated files from an output directory."""
+	clear_generated_output_directory(output_folder)
 
 
 def write_geojson_with_fallback(data, output_file):
 	"""Write GeoJSON atomically, using a fallback if the target is locked."""
+	output_file = ensure_parent_directory(output_file)
 	output_path = os.path.abspath(output_file)
 	output_directory = os.path.dirname(output_path) or os.curdir
 	file_descriptor, temporary_file = tempfile.mkstemp(
@@ -4343,7 +4509,7 @@ def write_platform_endpoint_diagnostic_map(
 		[bounds[1], bounds[0]],
 		[bounds[3], bounds[2]],
 	])
-	network_map.save(output_file)
+	network_map.save(ensure_parent_directory(output_file))
 	print(f"[Progress] Wrote platform endpoint diagnostic map to {output_file}.")
 
 
@@ -4673,7 +4839,7 @@ def write_station_boundary_origin_diagnostic_map(
 		[bounds[1], bounds[0]],
 		[bounds[3], bounds[2]],
 	])
-	network_map.save(output_file)
+	network_map.save(ensure_parent_directory(output_file))
 	print(
 		"[Progress] Wrote station boundary origin diagnostic map to "
 		f"{output_file}."
@@ -4804,7 +4970,7 @@ def write_redefined_network_map(graph, output_file=OUTPUT_NETWORK_MAP):
 		[bounds[1], bounds[0]],
 		[bounds[3], bounds[2]],
 	])
-	network_map.save(output_file)
+	network_map.save(ensure_parent_directory(output_file))
 	return output_file
 
 
@@ -5096,7 +5262,22 @@ def write_between_station_outputs(graph, station_nodes, output_folder=OUTPUT_COM
 	)
 
 
-def build_graph(input_file=INPUT_FILE):
+def build_graph(
+	input_file=INPUT_FILE,
+	speed_limit_source_file=SPEED_LIMIT_SOURCE_FILE,
+):
+	cleanup_stale_output_files(
+		(
+			(OUTPUT_NETWORK_SPLIT_DIR, "third_try_filtered_data*.geojson"),
+			(OUTPUT_NETWORK_SPLIT_DIR, "third_try_non_track_data*.geojson"),
+			(MAPS_DIR, "redefined_network_map*.html"),
+			(MAPS_DIR, "platform_endpoint_diagnostic_map*.html"),
+			(MAPS_DIR, "station_boundary_origin_diagnostic_map*.html"),
+			(MAPS_DIR, "station_boundary_geometry_points_map*.html"),
+		)
+	)
+	clear_output_directory(OUTPUT_COMPONENT_FOLDER)
+	clear_output_directory(OUTPUT_STATION_FOLDER)
 	"""Run the complete filtering, graph-building, and GeoJSON export pipeline."""
 	print(f"[Progress] Reading input data from {input_file}...")
 	data = gpd.read_file(input_file)
@@ -5105,6 +5286,43 @@ def build_graph(input_file=INPUT_FILE):
 	if data.crs is None:
 		raise ValueError("Input GeoJSON has no CRS")
 	print(f"[Progress] Loaded {len(data):,} input features.")
+	if speed_limit_source_file is not None:
+		print(
+			f"[Progress] Loading supplemental platform and speed-limit data "
+			f"from "
+			f"{speed_limit_source_file}..."
+		)
+		speed_limit_source = gpd.read_file(speed_limit_source_file)
+		if speed_limit_source.empty:
+			raise ValueError(
+				f"No features found in {speed_limit_source_file}"
+			)
+		data, updated_platforms, added_platforms = (
+			supplement_platform_features(
+				data,
+				speed_limit_source,
+				source_name=speed_limit_source_file,
+			)
+		)
+		print(
+			f"[Progress] Used fallback geometry for "
+			f"{updated_platforms:,} matching platforms and added "
+			f"{added_platforms:,} fallback-only platforms."
+		)
+		data = supplement_missing_speed_limits(
+			data,
+			speed_limit_source,
+			source_name=speed_limit_source_file,
+		)
+		supplemented_count = int(
+			data["maxspeed_source_dataset"]
+			.eq(str(speed_limit_source_file))
+			.sum()
+		)
+		print(
+			f"[Progress] Added {supplemented_count:,} missing speed-limit "
+			"tags by matching source feature IDs."
+		)
 
 	filtered_data = filter_input_features(data)
 	_, platform_station_names_by_index = station_platform_names(filtered_data)

@@ -1,15 +1,99 @@
+import argparse
 import gurobipy as gp
 from gurobipy import GRB
 import numpy as np
 import pandas as pd
 import pickle
 import csv
+import json
 import re
+from collections import defaultdict, deque
+from datetime import datetime
+from itertools import combinations
 from pathlib import Path
 from typing import TypeAlias
 
+from route_schedule_inputs import parse_full_route_blocks
+from case_study_routes import case_study_route_graph_path
+from project_paths import (
+    INPUT_ROLLING_STOCK_DIR,
+    INPUT_SCHEDULES_DIR,
+    INTERNAL_NETWORK_DIR,
+    INTERNAL_OPTIMIZATION_DIR,
+    INTERNAL_ROUTES_DIR,
+    INTERNAL_RUNNING_TIME_DIR,
+    INTERNAL_SCHEDULES_DIR,
+    OUTPUT_OPTIMIZATION_DIR,
+    ensure_parent_directory,
+)
 
 EventKey: TypeAlias = tuple[int, int, str, bool, str, int, str]
+LEGACY_ROUTE_IDS = frozenset(range(1, 23))
+
+DEFAULT_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR / "case_study_route_graphs.pkl"
+)
+DEFAULT_ALTERNATE_ARNHEM_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR / "case_study_route_graphs_arnhem_alternate.pkl"
+)
+
+DEFAULT_CORE_TWO_STOPS_17_18_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR
+	/ "case_study_route_graphs_core_two_stops_17_18.pkl"
+)
+DEFAULT_CORE_TWO_STOPS_17_18_ALTERNATE_ARNHEM_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR
+	/ "case_study_route_graphs_core_two_stops_17_18_arnhem_alternate.pkl"
+)
+DEFAULT_NO_ADDITIONAL_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR / "case_study_route_graphs_without_additional_routes.pkl"
+)
+DEFAULT_NO_ADDITIONAL_ALTERNATE_ARNHEM_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR
+	/ "case_study_route_graphs_without_additional_routes_arnhem_alternate.pkl"
+)
+DEFAULT_CORE_TWO_STOPS_17_18_NO_ADDITIONAL_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR
+	/ "case_study_route_graphs_core_two_stops_17_18_without_additional_routes.pkl"
+)
+DEFAULT_CORE_TWO_STOPS_17_18_NO_ADDITIONAL_ALTERNATE_ARNHEM_ROUTE_GRAPH_FILE = (
+	INTERNAL_ROUTES_DIR
+	/ "case_study_route_graphs_core_two_stops_17_18_without_additional_routes_arnhem_alternate.pkl"
+)
+DEFAULT_ALTERNATE_ARNHEM_RUNNING_TIME_FILE = (
+	INTERNAL_RUNNING_TIME_DIR
+	/ "running_time_between_nodes_arnhem_alternate.parquet"
+)
+DEFAULT_ALTERNATE_ARNHEM_BRAKING_TIME_FILE = (
+	INTERNAL_RUNNING_TIME_DIR
+	/ "braking_times_by_node_arnhem_alternate.parquet"
+)
+DEFAULT_CORE_TWO_STOPS_17_18_ALTERNATE_ARNHEM_RUNNING_TIME_FILE = (
+	INTERNAL_RUNNING_TIME_DIR
+	/ "running_time_between_nodes_core_two_stops_17_18_arnhem_alternate.parquet"
+)
+DEFAULT_CORE_TWO_STOPS_17_18_ALTERNATE_ARNHEM_BRAKING_TIME_FILE = (
+	INTERNAL_RUNNING_TIME_DIR
+	/ "braking_times_by_node_core_two_stops_17_18_arnhem_alternate.parquet"
+)
+DEFAULT_TRAIN_EVENT_TIMES_FILE = (
+	INTERNAL_SCHEDULES_DIR / "train_event_times.parquet"
+)
+MAGLEV_SCHEDULE_FILE = INPUT_SCHEDULES_DIR / "new_rail_routes_maglev.csv"
+
+
+def _is_legacy_route_id(route_id):
+	base_route_id = str(route_id).strip().split("__", 1)[0]
+	try:
+		return int(base_route_id) in LEGACY_ROUTE_IDS
+	except ValueError:
+		return False
+
+
+def _exclude_legacy_schedule_routes(schedule):
+	"""Drop obsolete route IDs 1-22 from optimizer schedule data."""
+	keep = ~schedule["train_id"].map(_is_legacy_route_id)
+	return schedule.loc[keep].reset_index(drop=True)
 
 
 def time_to_seconds(value):
@@ -51,6 +135,20 @@ def time_to_seconds(value):
 	return int(seconds)
 
 
+def schedule_seconds(value):
+	"""Convert numeric seconds, preserving elapsed hours after midnight."""
+	if isinstance(value, (int, float, np.integer, np.floating)):
+		seconds = float(value)
+		if (
+			not np.isfinite(seconds)
+			or seconds < 0
+			or not seconds.is_integer()
+		):
+			raise ValueError(f"Invalid schedule seconds {value!r}")
+		return int(seconds)
+	return time_to_seconds(value)
+
+
 def load_train_schedule(csv_file):
 	"""Load route blocks into a tidy schedule DataFrame.
 
@@ -64,6 +162,65 @@ def load_train_schedule(csv_file):
 		dtype=str,
 		keep_default_na=False,
 	)
+	with Path(csv_file).open(encoding="utf-8-sig", newline="") as handle:
+		full_route_blocks = parse_full_route_blocks(
+			list(csv.reader(handle)),
+			csv_file,
+		)
+	if full_route_blocks is not None:
+		rows = []
+		for train_id, events in full_route_blocks.items():
+			if _is_legacy_route_id(train_id):
+				continue
+			for route_event in events:
+				if route_event["required_edge_id"] is not None:
+					continue
+				event_type = " ".join(
+					route_event["event"].casefold()
+					.replace("-", " ")
+					.split()
+				)
+				earliest_time = route_event["earliest_time"]
+				latest_time = route_event["latest_time"]
+				rows.append({
+					"train_id": train_id,
+					"event": "pass_through" if event_type == "pass through" else event_type,
+					"station": route_event["station"],
+					"endpoint_type": "station",
+					"node_id": pd.NA,
+					"time": (
+						time_to_seconds(earliest_time)
+						if earliest_time is not None
+						else np.nan
+					),
+					"earliest_time": (
+						time_to_seconds(earliest_time)
+						if earliest_time is not None
+						else np.nan
+					),
+					"latest_time": (
+						time_to_seconds(latest_time)
+						if latest_time is not None
+						else np.nan
+					),
+					"platform_or_edge": (
+						route_event["platform_or_edge"]
+					),
+				})
+		result = pd.DataFrame(rows, columns=[
+			"train_id",
+			"event",
+			"station",
+			"endpoint_type",
+			"node_id",
+			"time",
+			"earliest_time",
+			"latest_time",
+			"platform_or_edge",
+		])
+		result["node_id"] = pd.array(result["node_id"], dtype="Int64")
+		return _exclude_legacy_schedule_routes(result)
+
 	schedule_values = schedule.to_numpy(dtype=str)
 
 	route_blocks = []
@@ -176,9 +333,56 @@ def load_train_schedule(csv_file):
 		],
 	)
 	result["node_id"] = pd.array(result["node_id"], dtype="Int64")
-	return result
+	return _exclude_legacy_schedule_routes(result)
 
-def load_rolling_stock_data(csv_file="rolling_stock_data.csv"):
+
+def _pass_through_node_for_row(graph, row):
+	"""Resolve a scheduled pass-through row to its assigned waypoint node."""
+	row_value = getattr(row, "platform_or_edge", None)
+	if row_value is not None and pd.isna(row_value):
+		row_value = None
+	row_value = str(row_value).strip() if row_value else None
+	requested_platform = (
+		row_value[1:-1].strip()
+		if row_value and row_value.startswith("[") and row_value.endswith("]")
+		else None
+	)
+	requested_edge = (
+		row_value if row_value and requested_platform is None else None
+	)
+	station_key = " ".join(str(row.station).split()).casefold()
+	candidates = [
+		stop
+		for stop in graph.graph.get("pass_through_stops", ())
+		if " ".join(str(stop.get("station", "")).split()).casefold()
+		== station_key
+		and (
+			requested_platform is None
+			or str(stop.get("platform") or "").strip().casefold()
+			== requested_platform.casefold()
+		)
+		and (
+			requested_edge is None
+			or str(stop.get("edge_id") or "").strip() == requested_edge
+		)
+	]
+	if len(candidates) != 1:
+		raise ValueError(
+			f"Train {graph.graph.get('train_id')!r} has "
+			f"{len(candidates)} matching routed pass-throughs at "
+			f"{row.station!r} for {row_value!r}"
+		)
+	node_id = candidates[0].get("node_id")
+	if node_id is None:
+		raise ValueError(
+			f"Routed pass-through at {row.station!r} has no node ID"
+		)
+	return node_id
+
+
+def load_rolling_stock_data(
+	csv_file=INPUT_ROLLING_STOCK_DIR / "rolling_stock_data.csv",
+):
 	"""Load rolling-stock data into the global ``U`` DataFrame.
 
 	The CSV stores rolling-stock types in columns and their properties in
@@ -190,7 +394,9 @@ def load_rolling_stock_data(csv_file="rolling_stock_data.csv"):
 	return U
 
 
-def load_braking_times(parquet_file="braking_times_by_node.parquet"):
+def load_braking_times(
+	parquet_file=INTERNAL_RUNNING_TIME_DIR / "braking_times_by_node.parquet",
+):
 	"""Load braking times indexed by route-node ID and route ID."""
 	braking_times = {}
 	frame = pd.read_parquet(parquet_file)
@@ -230,6 +436,372 @@ def load_braking_times(parquet_file="braking_times_by_node.parquet"):
 				) from error
 		braking_times[node_id] = values
 	return braking_times
+
+
+def load_calculated_edge_speeds(running_time_frame):
+	"""Index calculated maximum edge speeds by route and edge ID."""
+	required_columns = {
+		"Train ID",
+		"Edge ID",
+		"Origin Node",
+		"Destination Node",
+		"Maximum Speed (km/h)",
+	}
+	missing_columns = required_columns - set(running_time_frame.columns)
+	if missing_columns:
+		raise ValueError(
+			"Running-time data is missing required column(s): "
+			+ ", ".join(sorted(missing_columns))
+		)
+	route_speeds = {}
+	shared_speeds = {}
+	for row_number, row in enumerate(
+		running_time_frame.to_dict("records"),
+		start=2,
+	):
+		try:
+			route_id = str(row["Train ID"]).strip()
+			edge_id = str(row["Edge ID"]).strip()
+			origin = str(row["Origin Node"]).strip()
+			destination = str(row["Destination Node"]).strip()
+			speed = float(row["Maximum Speed (km/h)"])
+		except (TypeError, ValueError) as error:
+			raise ValueError(
+				f"Invalid calculated edge speed on row {row_number}"
+			) from error
+		if (
+			not route_id
+			or not edge_id
+			or not origin
+			or not destination
+			or not np.isfinite(speed)
+			or speed <= 0
+		):
+			raise ValueError(
+				f"Invalid calculated edge speed on row {row_number}"
+			)
+		key = (route_id, edge_id, origin, destination)
+		route_speeds[key] = min(
+			speed,
+			route_speeds.get(key, speed),
+		)
+		shared_key = (edge_id, origin, destination)
+		shared_speeds[shared_key] = min(
+			speed,
+			shared_speeds.get(shared_key, speed),
+		)
+	return route_speeds, shared_speeds
+
+
+def load_gtfs_route_classifications(parquet_file):
+	"""Map exported GTFS service classes to optimizer stock and route types."""
+	frame = pd.read_parquet(parquet_file)
+	required_columns = {"route_id", "service_type"}
+	missing_columns = required_columns - set(frame.columns)
+	if missing_columns:
+		raise ValueError(
+			f"GTFS schedule {parquet_file!r} is missing columns "
+			+ ", ".join(sorted(missing_columns))
+		)
+	service_types_by_route = {}
+	for route_id, service_type in zip(
+		frame["route_id"],
+		frame["service_type"],
+	):
+		if pd.isna(route_id) or pd.isna(service_type):
+			raise ValueError(
+				f"GTFS schedule {parquet_file!r} contains a missing route ID "
+				"or service type"
+			)
+		route_id = str(route_id).strip()
+		service_type = " ".join(
+			str(service_type).strip().casefold().split()
+		)
+		if not route_id or not service_type:
+			raise ValueError(
+				f"GTFS schedule {parquet_file!r} contains an empty route ID "
+				"or service type"
+			)
+		service_types_by_route.setdefault(route_id, set()).add(service_type)
+
+	train_types = {}
+	route_types = {}
+	skipped_routes = set()
+	for route_id, service_types in service_types_by_route.items():
+		if len(service_types) != 1:
+			raise ValueError(
+				f"GTFS schedule {parquet_file!r} has conflicting service "
+				f"types for route {route_id!r}: "
+				f"{', '.join(sorted(service_types))}"
+			)
+		service_type = next(iter(service_types))
+		if service_type.startswith(("ice", "nightjet")):
+			skipped_routes.add(route_id)
+		elif (
+			service_type.startswith("sprinter")
+			or service_type.startswith(("re", "rs"))
+			or route_id.casefold().startswith(("re", "rs"))
+		):
+			train_types[route_id] = "SLT-6"
+			route_types[route_id] = "sprinter"
+		elif service_type.startswith("intercity") or (
+			service_type.startswith("ic")
+			and not service_type.startswith("ice")
+		):
+			train_types[route_id] = "VIRM-6"
+			route_types[route_id] = "intercity"
+	return train_types, route_types, skipped_routes
+
+
+def route_graph_schedule_events(route_graphs, scheduled_route_ids):
+	"""Read attached stop times for routes without separate schedule rows."""
+	scheduled_route_ids = {
+		str(route_id).strip() for route_id in scheduled_route_ids
+	}
+	records = []
+	for raw_route_id, graph in route_graphs.items():
+		route_id = str(raw_route_id).strip()
+		if route_id in scheduled_route_ids:
+			continue
+		if "station_stops" not in graph.graph:
+			raise ValueError(
+				f"Route graph {route_id!r} has no schedule rows or attached "
+				"station-stop data"
+			)
+		stops = graph.graph["station_stops"]
+		if not stops:
+			raise ValueError(
+				f"Route graph {route_id!r} has no attached station stops"
+			)
+		for stop in stops:
+			station = str(stop.get("station") or "").strip()
+			if not station:
+				raise ValueError(
+					f"Route graph {route_id!r} has a station stop with no name"
+				)
+			stop_records = []
+			for event_type in ("arrival", "departure"):
+				value = stop.get(f"{event_type}_time")
+				if value is None or pd.isna(value) or not str(value).strip():
+					continue
+				try:
+					seconds = time_to_seconds(value)
+				except ValueError as error:
+					raise ValueError(
+						f"Invalid {event_type} time {value!r} for route "
+						f"{route_id!r} at {station!r}"
+					) from error
+				stop_records.append({
+					"train_id": route_id,
+					"event": event_type,
+					"station": station,
+					"endpoint_type": "station",
+					"node_id": pd.NA,
+					"time": seconds,
+					"earliest_time": np.nan,
+					"latest_time": np.nan,
+					"platform_or_edge": stop.get("platform"),
+				})
+			if not stop_records:
+				raise ValueError(
+					f"Route graph {route_id!r} has no stop time at "
+					f"{station!r}"
+				)
+			records.extend(stop_records)
+
+	return pd.DataFrame(records, columns=[
+		"train_id",
+		"event",
+		"station",
+		"endpoint_type",
+		"node_id",
+		"time",
+		"earliest_time",
+		"latest_time",
+		"platform_or_edge",
+	])
+
+
+def split_route_graph_schedule_events(route_graphs, schedule_events):
+	"""Separate attached schedules for new routes from existing routes."""
+	additional_route_ids = {
+		str(route_id).strip()
+		for route_id, graph in route_graphs.items()
+		if graph.graph.get("is_additional_route", False)
+	}
+	is_additional = schedule_events["train_id"].map(
+		lambda route_id: str(route_id).strip() in additional_route_ids
+	)
+	return (
+		schedule_events.loc[~is_additional].reset_index(drop=True),
+		schedule_events.loc[is_additional].reset_index(drop=True),
+	)
+
+
+def connection_constraints_from_route_graphs(
+	route_graphs,
+	station_activity_events,
+	events,
+):
+	"""Resolve labelled route connections to scheduled arrival/departure events."""
+	route_ids_by_label = {
+		str(route_id).strip(): route_id for route_id in route_graphs
+	}
+	event_ids_by_key = {}
+	for activity in station_activity_events:
+		event_id = activity["event_id"]
+		item = events[event_id]
+		if item.initial_time is None or pd.isna(item.initial_time):
+			continue
+		event_type = str(activity["event_type"]).strip().casefold()
+		if event_type in {"arrive", "arrival"}:
+			event_type = "arrival"
+		elif event_type in {"depart", "departure"}:
+			event_type = "departure"
+		else:
+			continue
+		key = (
+			str(activity["route"]).strip(),
+			" ".join(str(activity["station"]).strip().casefold().split()),
+			event_type,
+			int(item.initial_time),
+		)
+		event_ids_by_key.setdefault(key, []).append(event_id)
+
+	connection_constraints = []
+	for raw_from_train_id, route_graph in route_graphs.items():
+		from_train_id = str(raw_from_train_id).strip()
+		if route_graph.graph.get("is_additional_route", False):
+			continue
+		for connection in route_graph.graph.get("connection_labels", ()):
+			to_train_id = str(connection["to_train_id"]).strip()
+			if to_train_id not in route_ids_by_label:
+				continue
+			to_graph = route_graphs[route_ids_by_label[to_train_id]]
+			if to_graph.graph.get("is_additional_route", False):
+				continue
+			station = " ".join(
+				str(connection["station"]).strip().casefold().split()
+			)
+			arrival_time = schedule_seconds(
+				connection["scheduled_arrival_time"]
+			)
+			departure_time = schedule_seconds(
+				connection["scheduled_departure_time"]
+			)
+			arrival_key = (
+				from_train_id,
+				station,
+				"arrival",
+				arrival_time,
+			)
+			departure_key = (
+				to_train_id,
+				station,
+				"departure",
+				departure_time,
+			)
+			arrival_event_ids = event_ids_by_key.get(arrival_key, ())
+			departure_event_ids = event_ids_by_key.get(departure_key, ())
+			if len(arrival_event_ids) != 1 or len(departure_event_ids) != 1:
+				raise ValueError(
+					"Could not uniquely resolve labelled connection "
+					f"{from_train_id!r} to {to_train_id!r} at "
+					f"{connection['station']!r} to optimizer events"
+				)
+			arrival_event_id = arrival_event_ids[0]
+			departure_event_id = departure_event_ids[0]
+			arrival_event = events[arrival_event_id]
+			departure_event = events[departure_event_id]
+			if not arrival_event.is_initial or not departure_event.is_initial:
+				raise ValueError(
+					"Connection labels must only refer to existing scheduled "
+					f"trains: {from_train_id!r} to {to_train_id!r}"
+				)
+			minimum_transfer_seconds = int(
+				connection["minimum_transfer_seconds"]
+			)
+			if (
+				departure_event.initial_time - arrival_event.initial_time
+				< minimum_transfer_seconds
+			):
+				raise ValueError(
+					"Optimizer schedule no longer satisfies labelled "
+					f"connection {from_train_id!r} to {to_train_id!r} at "
+					f"{connection['station']!r}"
+				)
+			connection_constraints.append((
+				arrival_event_id,
+				departure_event_id,
+				minimum_transfer_seconds,
+			))
+	return connection_constraints
+
+
+def _route_type_category(route_type):
+	normalized = " ".join(str(route_type).strip().casefold().split())
+	if normalized.startswith(("sprinter", "re", "rs")):
+		return "sprinter"
+	if normalized.startswith(("intercity", "ic")):
+		return "intercity"
+	if normalized.startswith("maglev"):
+		return "maglev"
+	if normalized.startswith("freight"):
+		return "freight"
+	return None
+
+
+def apply_train_number_rolling_stock_overrides(
+	route_graphs,
+	train_types_by_route,
+	route_types_by_route,
+	schedule_rows,
+):
+	"""Apply the calculator's Maglev and Amsterdam freight train rules."""
+	train_types = dict(train_types_by_route)
+	route_types = dict(route_types_by_route)
+	schedule_endpoints = {}
+	route_ids = schedule_rows["train_id"].map(
+		lambda value: str(value).strip()
+	)
+	for route_id, rows in schedule_rows.groupby(route_ids, sort=False):
+		station_rows = rows[rows["endpoint_type"] == "station"]
+		if not station_rows.empty:
+			schedule_endpoints[route_id] = (
+				str(station_rows.iloc[0]["station"]),
+				str(station_rows.iloc[-1]["station"]),
+			)
+
+	for raw_route_id in route_graphs:
+		route_id = str(raw_route_id).strip()
+		route_graph = route_graphs[raw_route_id]
+		source_route_id = (
+			route_graph.graph.get("source_train_id")
+			if route_graph is not None
+			else None
+		)
+		train_number = str(source_route_id or route_id).strip()
+		prefix = train_number[:1].casefold()
+		if prefix == "m":
+			train_types[route_id] = "Maglev"
+			route_types[route_id] = "maglev"
+		elif prefix == "f":
+			route_types[route_id] = "freight"
+			endpoints = (
+				schedule_endpoints.get(route_id)
+				or schedule_endpoints.get(train_number)
+			)
+			if endpoints is None:
+				continue
+			first_station, last_station = (
+				" ".join(station.casefold().split())
+				for station in endpoints
+			)
+			if first_station == "amsterdam centraal":
+				train_types[route_id] = "Freight Train Full"
+			elif last_station == "amsterdam centraal":
+				train_types[route_id] = "Freight Train Empty"
+	return train_types, route_types
 
 
 def calculate_braking_times(train_type, rolling_stock_data=None):
@@ -294,13 +866,72 @@ def calculate_braking_times(train_type, rolling_stock_data=None):
 	return speeds / brake_acceleration
 
 
+def calculate_braking_time_from_speed_limit(
+	train_type,
+	speed_limit_kmh,
+	rolling_stock_data=None,
+):
+	"""Return the model's full-stop braking time from an edge speed limit."""
+	if rolling_stock_data is None:
+		rolling_stock_data = U
+	if not isinstance(rolling_stock_data, pd.DataFrame):
+		raise TypeError("rolling_stock_data must be a pandas DataFrame")
+	if train_type not in rolling_stock_data.columns:
+		raise KeyError(
+			f"Train type {train_type!r} is not present in rolling-stock data"
+		)
+
+	brake_acceleration_row = next(
+		(
+			index for index in rolling_stock_data.index
+			if " ".join(
+				str(index).strip().casefold().replace("_", " ").split()
+			) == "brake acceleration (m/s^2)"
+		),
+		None,
+	)
+	if brake_acceleration_row is None:
+		raise KeyError(
+			"Rolling-stock data is missing brake acceleration (m/s^2)"
+		)
+	try:
+		brake_acceleration = float(
+			rolling_stock_data.at[brake_acceleration_row, train_type]
+		)
+		speed_limit_kmh = float(speed_limit_kmh)
+	except (TypeError, ValueError) as error:
+		raise ValueError(
+			f"Train type {train_type!r} has invalid braking data or "
+			f"speed limit {speed_limit_kmh!r}"
+		) from error
+	if not np.isfinite(brake_acceleration) or brake_acceleration <= 0:
+		raise ValueError(
+			f"Train type {train_type!r} must have a finite positive "
+			"brake acceleration"
+		)
+	if not np.isfinite(speed_limit_kmh) or speed_limit_kmh < 0:
+		raise ValueError("Speed limit must be finite and non-negative")
+	return speed_limit_kmh / 3.6 / brake_acceleration
+
+
+def _route_edge_speed_limit(data, train_type):
+	"""Select the edge speed-limit label applicable to this train model."""
+	attribute = (
+		"speed_limit_maglev_kmh"
+		if "maglev" in str(train_type).casefold()
+		else "speed_limit_conventional_kmh"
+	)
+	return data.get(attribute)
+
+
 def calculate_startup_travel_time(train_type, rolling_stock_data=None, time_step=0.01,):
 	"""Return the time for a train to travel one train length from rest.
 
 	Conventional trains use the Davis Equation
 	``A + Bv + Cv²`` for resistance. Maglev trains use the traditional
-	aerodynamic equation ``0.5 * rho * Cd * area * v²``. Combined types such
-	as ``"VIRM-6+VIRM-6"`` are resolved by combining their component columns.
+	aerodynamic and magnetic resistance equations, with constant tractive
+	force. Combined types such as ``"VIRM-6+VIRM-6"`` are resolved by
+	combining their component columns.
 	"""
 	if rolling_stock_data is None:
 		rolling_stock_data = U
@@ -349,7 +980,15 @@ def calculate_startup_travel_time(train_type, rolling_stock_data=None, time_step
 	power_values = values("power (w)")
 	tractive_force_values = values("max tractive force (n)")
 	max_speed_values = values("max speed (km/h)")
-	if not mass_values or not length_values or not power_values:
+	is_maglev = all(
+		component.casefold() == "maglev"
+		for component in components
+	)
+	if (
+		not mass_values
+		or not length_values
+		or (not power_values and not is_maglev)
+	):
 		raise ValueError(
 			f"Train type {train_type!r} lacks mass, length, or power data"
 		)
@@ -360,33 +999,47 @@ def calculate_startup_travel_time(train_type, rolling_stock_data=None, time_step
 
 	mass = sum(mass_values)
 	length = sum(length_values)
-	power = sum(power_values)
+	power = sum(power_values) if power_values else 0.0
 	max_tractive_force = sum(tractive_force_values)
 	max_speed = min(max_speed_values) / 3.6
-	is_maglev = all(
-		component.casefold() == "maglev"
-		for component in components
-	)
 	if is_maglev:
 		drag_values = values("drag coefficient")
 		width_values = values("width (m)")
 		height_values = values("height (m)")
-		if not drag_values or not width_values or not height_values:
+		number_of_cars_values = values("number of cars")
+		if (
+			not drag_values
+			or not width_values
+			or not height_values
+			or not number_of_cars_values
+		):
 			raise ValueError(
-				f"Maglev type {train_type!r} lacks aerodynamic data"
+				f"Maglev type {train_type!r} lacks aerodynamic or "
+				"magnetic-resistance data"
 			)
 		air_density = 1.204
 		drag_coefficient = max(drag_values)
 		frontal_area = max(width_values) * max(height_values)
+		number_of_cars = sum(number_of_cars_values)
 
 		def resistance_at(speed):
-			return (
+			aerodynamic_resistance = (
 				0.5
 				* air_density
 				* drag_coefficient
 				* frontal_area
 				* speed**2
 			)
+			magnetic_resistance = (
+				1000
+				* number_of_cars
+				* (0.1 * np.sqrt(speed) + 0.02 * speed**0.7)
+			)
+			if speed > 100 / 3.6:
+				magnetic_resistance += (
+					1000 * number_of_cars * (max_tractive_force - 0.2)
+				)
+			return aerodynamic_resistance + magnetic_resistance
 	else:
 		quadratic_values = values("quadratic resistance (ns^2/m^2)")
 		linear_values = values("linear resistance (ns/m)")
@@ -415,9 +1068,10 @@ def calculate_startup_travel_time(train_type, rolling_stock_data=None, time_step
 	elapsed = 0.0
 	while distance < length:
 		resistance = resistance_at(speed)
-		available_force = min(
-			max_tractive_force,
-			power / max(speed, 1e-6),
+		available_force = (
+			max_tractive_force
+			if is_maglev
+			else min(max_tractive_force, power / max(speed, 1e-6))
 		)
 		acceleration = max((available_force - resistance) / mass, 0.0)
 		if speed >= max_speed and acceleration <= 0:
@@ -597,19 +1251,31 @@ def load_track_segments(pickle_file):
 	return track_segments, L
 
 
-def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl", existing_schedule_file="existing_rail_routes.csv", additional_schedule_file="additional_rail_routes.csv", route_data_file="route_data.csv", braking_time_file="braking_times_by_node.parquet",):
+def load_and_populate_route_events(
+	route_graph_file=DEFAULT_ROUTE_GRAPH_FILE,
+	existing_schedule_file=INPUT_SCHEDULES_DIR / "existing_rail_routes.csv",
+	additional_schedule_file=INPUT_SCHEDULES_DIR / "new_rail_routes_full.csv",
+	route_data_file=INPUT_ROLLING_STOCK_DIR / "route_data.csv",
+	braking_time_file=INTERNAL_RUNNING_TIME_DIR / "braking_times_by_node.parquet",
+	running_time_file=(
+		INTERNAL_RUNNING_TIME_DIR / "running_time_between_nodes.parquet"
+	),
+	gtfs_schedule_file=INTERNAL_SCHEDULES_DIR / "ns_station_schedule.parquet",
+	filter_schedules_to_route_graphs=False,
+	maglev_schedule_file=MAGLEV_SCHEDULE_FILE,
+):
 	"""Load route graphs and schedules and populate all route event sets.
 
 	The returned ``V_*`` values contain event IDs, while ``Events`` contains
-	the corresponding :class:`event` objects. ``new_rail_routes.csv`` is used
-	automatically when the requested additional-schedule filename is absent.
+	the corresponding :class:`event` objects. Route-graph station-stop times
+	supplement schedule files for routes without separate schedule rows.
 	Graph nodes are expected to expose ``node_id``, ``retained_for``, and
 	``platform_stations`` attributes where applicable.
 	"""
 	global Events, V, V_initial, V_additional, N_initial, N_additional
-	global I, pi, s, t, q, l, tw_min, tw_max
+	global I, pi, tw_min, tw_max
 	global running_time_max, running_time_min, dwell_time_max, dwell_time_min
-	global headway_time_min, p, rho
+	global headway_time_min, rho
 	global E_dwell, E_running, E_travel, E_headway
 	global train_priorities, startup_travel_times, braking_times
 	global T_initial, T_additional, T
@@ -620,6 +1286,15 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 		route_graphs = pickle.load(graph_file)
 	if not isinstance(route_graphs, dict) or not route_graphs:
 		raise ValueError("The route graph pickle must contain route graphs")
+	route_graphs = {
+		route_id: graph
+		for route_id, graph in route_graphs.items()
+		if not _is_legacy_route_id(route_id)
+	}
+	if not route_graphs:
+		raise ValueError(
+			"No routes remain after excluding legacy route IDs 1-22"
+		)
 
 	def schedule_path(filename, fallback=None):
 		path = Path(filename)
@@ -632,12 +1307,20 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	existing_path = schedule_path(existing_schedule_file)
 	additional_path = schedule_path(
 		additional_schedule_file,
-		"new_rail_routes.csv",
+		INPUT_SCHEDULES_DIR / "new_rail_routes.csv",
 	)
 	schedules = {
 		"existing": load_train_schedule(existing_path),
 		"additional": load_train_schedule(additional_path),
 	}
+	if maglev_schedule_file is not None:
+		schedules["additional"] = pd.concat(
+			[
+				schedules["additional"],
+				load_train_schedule(maglev_schedule_file),
+			],
+			ignore_index=True,
+		)
 	schedule_rows = pd.concat(schedules.values(), ignore_index=True)
 	with Path(route_data_file).open(
 		encoding="utf-8-sig",
@@ -714,14 +1397,124 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				f"train {train_id!r}"
 			)
 		route_train_types[str(train_id).strip()] = train_type_row[column].strip()
+
+	gtfs_train_types, gtfs_route_types, skipped_gtfs_routes = (
+		load_gtfs_route_classifications(gtfs_schedule_file)
+	)
+	route_train_types.update(gtfs_train_types)
+	route_types.update(gtfs_route_types)
+	route_train_types, route_types = (
+		apply_train_number_rolling_stock_overrides(
+			route_graphs,
+			route_train_types,
+			route_types,
+			schedule_rows,
+		)
+	)
+	route_graphs = {
+		route_id: graph
+		for route_id, graph in route_graphs.items()
+		if str(route_id).strip().split("__", 1)[0]
+		not in skipped_gtfs_routes
+	}
+	if not route_graphs:
+		raise ValueError("No supported routes remain after skipping ICE and Nightjet")
+	if filter_schedules_to_route_graphs:
+		scheduled_route_ids = {
+			str(route_id).strip() for route_id in route_graphs
+		}
+		original_schedule_rows = sum(
+			len(schedule) for schedule in schedules.values()
+		)
+		for schedule_type, schedule in schedules.items():
+			route_ids = schedule["train_id"].map(
+				lambda value: str(value).strip()
+			)
+			schedules[schedule_type] = schedule.loc[
+				route_ids.isin(scheduled_route_ids)
+			].reset_index(drop=True)
+		schedule_rows = pd.concat(schedules.values(), ignore_index=True)
+		print(
+			"Schedule filtering retained "
+			f"{len(schedule_rows):,} of {original_schedule_rows:,} rows "
+			"matching selected route graphs."
+		)
+	scheduled_route_ids = {
+		str(value).strip()
+		for schedule in schedules.values()
+		for value in schedule["train_id"]
+	}
+	graph_schedule_rows = route_graph_schedule_events(
+		route_graphs,
+		scheduled_route_ids,
+	)
+	if not graph_schedule_rows.empty:
+		existing_graph_schedule_rows, additional_graph_schedule_rows = (
+			split_route_graph_schedule_events(
+				route_graphs,
+				graph_schedule_rows,
+			)
+		)
+		schedules["existing"] = pd.concat(
+			[
+				schedules["existing"],
+				existing_graph_schedule_rows,
+			],
+			ignore_index=True,
+		)
+		schedules["additional"] = pd.concat(
+			[
+				schedules["additional"],
+				additional_graph_schedule_rows,
+			],
+			ignore_index=True,
+		)
+		schedule_rows = pd.concat(
+			schedules.values(),
+			ignore_index=True,
+		)
+		print(
+			"Loaded attached stop times for "
+			f"{graph_schedule_rows['train_id'].nunique():,} route graphs."
+		)
+	if filter_schedules_to_route_graphs and schedule_rows.empty:
+		raise ValueError(
+			"No schedule events or attached stop times match the selected "
+			"route graphs"
+		)
+	for route_id in route_graphs:
+		key = str(route_id).strip()
+		base_key = key.split("__", 1)[0]
+		if key not in route_train_types and base_key in route_train_types:
+			route_train_types[key] = route_train_types[base_key]
+		if key not in route_types and base_key in route_types:
+			route_types[key] = route_types[base_key]
+		if key not in route_train_types or not route_train_types[key]:
+			raise ValueError(
+				f"No rolling-stock type found for route {key!r}"
+			)
+		if key not in route_types or not route_types[key]:
+			route_types[key] = _route_type_category(
+				route_train_types[key]
+			)
+		if route_types[key] is None:
+			raise ValueError(f"No optimizer route type found for route {key!r}")
+
 	rolling_stock_data = load_rolling_stock_data()
 	braking_times = load_braking_times(braking_time_file)
+	running_time_frame = pd.read_parquet(running_time_file)
+	calculated_edge_speeds, shared_edge_speeds = load_calculated_edge_speeds(
+		running_time_frame
+	)
 	startup_travel_times = {
 		train_type: calculate_startup_travel_time(
 			train_type,
 			rolling_stock_data,
 		)
-		for train_type in set(route_train_types.values())
+		for train_type in {
+			route_train_types[str(route_id).strip()]
+			for route_id in route_graphs
+		}
 	}
 	initial_routes = {
 		str(value).strip() for value in schedules["existing"]["train_id"]
@@ -766,7 +1559,29 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			names.add(station)
 		return {key(name) for name in names}
 
-	def ordered_edges(graph):
+	def ordered_edges(graph, train_id):
+		def speed_limit(data, fallback_edge_id, origin, destination):
+			train_type = route_train_types[str(train_id).strip()]
+			category_limit = _route_edge_speed_limit(data, train_type)
+			if category_limit is not None:
+				return category_limit
+			for attribute in ("speed_limit_kmh", "speed_limit", "maxspeed"):
+				value = data.get(attribute)
+				if value is not None:
+					return value
+			edge_id = data.get("edge_id", fallback_edge_id)
+			route_key = (
+				str(train_id).strip(),
+				str(edge_id).strip(),
+				str(origin).strip(),
+				str(destination).strip(),
+			)
+			shared_key = route_key[1:]
+			return calculated_edge_speeds.get(
+				route_key,
+				shared_edge_speeds.get(shared_key),
+			)
+
 		assigned = list(graph.graph.get("assigned_edges", ()))
 		route_node_ids = list(graph.graph.get("route_node_ids", ()))
 		records = []
@@ -799,9 +1614,11 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				"edge_id": data.get("edge_id", edge_id),
 				"origin": node_id(graph, first),
 				"destination": node_id(graph, second),
-				"speed_limit": data.get(
-					"speed_limit_kmh",
-					data.get("speed_limit", data.get("maxspeed")),
+				"speed_limit": speed_limit(
+					data,
+					edge_id,
+					node_id(graph, first),
+					node_id(graph, second),
 				),
 			})
 			previous = node_id(graph, second)
@@ -812,9 +1629,11 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				"edge_id": data.get("edge_id"),
 				"origin": node_id(graph, first),
 				"destination": node_id(graph, second),
-				"speed_limit": data.get(
-					"speed_limit_kmh",
-					data.get("speed_limit", data.get("maxspeed")),
+				"speed_limit": speed_limit(
+					data,
+					data.get("edge_id"),
+					node_id(graph, first),
+					node_id(graph, second),
 				),
 			})
 		return records
@@ -822,30 +1641,45 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	route_data = {}
 	for train_id in route_graphs:
 		graph = route_graph(train_id)
+		edges = ordered_edges(graph, train_id)
 		nodes = []
-		for edge in ordered_edges(graph):
+		for edge in edges:
 			if not nodes:
 				nodes.append(edge["origin"])
 			nodes.append(edge["destination"])
+		expected_nodes = list(graph.graph.get("route_node_ids", ()))
+		if edges and expected_nodes and nodes != expected_nodes:
+			raise ValueError(
+				f"Route {train_id!r} edge sequence resolves to nodes "
+				f"{nodes!r}, but its route_node_ids are {expected_nodes!r}; "
+				"speed-limit-change nodes must be included in assigned_edges"
+			)
+		if expected_nodes and len(expected_nodes) > 1 and not edges:
+			raise ValueError(
+				f"Route {train_id!r} has route_node_ids but no directed "
+				"assigned edges; speed-limit-change nodes cannot be connected "
+				"to route events"
+			)
 		if not nodes:
-			nodes = list(graph.graph.get("route_node_ids", ()))
-		distance = {
-			node_id_value: index
-			for index, node_id_value in enumerate(nodes)
-		}
+			nodes = expected_nodes
+		node_visit_indices = {}
+		for visit_index, node_id_value in enumerate(nodes):
+			node_visit_indices.setdefault(node_id_value, []).append(
+				visit_index
+			)
 		route_rows = schedule_rows[
 			schedule_rows["train_id"].map(lambda value: str(value).strip())
 			== str(train_id).strip()
 		]
 		known_times = [
-			time_to_seconds(row.time)
+			schedule_seconds(row.time)
 			for row in route_rows.itertuples()
 		]
 		route_data[str(train_id).strip()] = {
 			"graph": graph,
 			"nodes": nodes,
-			"distance": distance,
-			"edges": ordered_edges(graph),
+			"node_visit_indices": node_visit_indices,
+			"edges": edges,
 			"rows": route_rows,
 			"start_time": min(known_times) if known_times else None,
 			"end_time": max(known_times) if known_times else None,
@@ -874,46 +1708,55 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 
 	def node_metadata(route_id, route):
 		graph = route["graph"]
+		train_type = route_train_types[route_id]
+		is_maglev = "maglev" in str(train_type).casefold()
+		speed_change_attribute = (
+			"speed limit change: maglev"
+			if is_maglev
+			else "speed limit change: conventional"
+		)
 		metadata = {}
-		metadata_nodes = list(route["nodes"])
-		for edge in route["edges"]:
-			for node in (edge["origin"], edge["destination"]):
-				if node not in metadata_nodes:
-					metadata_nodes.append(node)
-		for index, node in enumerate(metadata_nodes):
-			ordered_incoming = (
-				route["edges"][index - 1]
-				if index > 0
-				and index - 1 < len(route["edges"])
+		for visit_index, node in enumerate(route["nodes"]):
+			incoming = (
+				route["edges"][visit_index - 1]
+				if visit_index > 0
+				and visit_index - 1 < len(route["edges"])
 				else None
 			)
-			incoming = ordered_incoming
-			if incoming is None or incoming["destination"] != node:
-				incoming = next(
-					(
-						edge for edge in route["edges"]
-						if edge["destination"] == node
-					),
-					None,
-				)
-			outgoing = next(
-				(edge for edge in route["edges"]
-				 if edge["origin"] == node),
-				None,
+			outgoing = (
+				route["edges"][visit_index]
+				if visit_index < len(route["edges"])
+				else None
 			)
 			attributes = graph.nodes[graph_node(graph, node)]
 			if incoming is None:
 				incoming_speed_limit = None
+				braking_time = 0.0
 			else:
 				incoming_speed_limit = speed_limit_mps(
 					incoming["speed_limit"],
 					route_id,
 					node,
 				)
-			metadata[node] = {
-				"ordinal": index + 1,
+				braking_time = calculate_braking_time_from_speed_limit(
+					train_type,
+					incoming_speed_limit * 3.6,
+					rolling_stock_data,
+				)
+			if outgoing is None:
+				outgoing_speed_limit = None
+			else:
+				outgoing_speed_limit = speed_limit_mps(
+					outgoing["speed_limit"],
+					route_id,
+					node,
+				)
+			metadata[visit_index] = {
+				"node_id": node,
+				"ordinal": visit_index + 1,
 				"incoming_speed_limit": incoming_speed_limit,
 				"speed_limit": incoming_speed_limit,
+				"braking_time": braking_time,
 				"station": bool(station_names(graph, node)),
 				"switch": "switch" in set(
 					attributes.get("retained_for", ())
@@ -928,21 +1771,27 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 					outgoing["edge_id"] if outgoing else None
 				),
 			}
-			metadata[node]["speed_change"] = False
-		for index, node in enumerate(route["nodes"]):
-			metadata[node]["speed_change"] = (
-				index > 0
-				and metadata[node]["speed_limit"] is not None
-				and metadata[route["nodes"][index - 1]]["speed_limit"] is not None
-				and not np.isclose(
-					metadata[node]["speed_limit"],
-					metadata[route["nodes"][index - 1]]["speed_limit"],
+			metadata[visit_index]["speed_change"] = (
+				bool(attributes.get(speed_change_attribute))
+				or (
+					incoming_speed_limit is not None
+					and outgoing_speed_limit is not None
+					and not np.isclose(
+						incoming_speed_limit,
+						outgoing_speed_limit,
+					)
 				)
 			)
 		return metadata
 
 	for route_id, route in route_data.items():
 		route["node_metadata"] = node_metadata(route_id, route)
+		for node in route["node_metadata"].values():
+			route_braking_times = braking_times.setdefault(
+				node["node_id"],
+				{},
+			)
+			route_braking_times[route_id] = node["braking_time"]
 
 	def vehicle_length(train_type):
 		components = [
@@ -983,20 +1832,25 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	def headway_value(first_event, second_event):
 		first_route = route_data[str(first_event.route_id).strip()]
 		second_route_id = str(second_event.route_id).strip()
-		first_node = first_route["node_metadata"][first_event.node]
+		first_visit_index = first_event.visit_index
+		if first_visit_index is None:
+			first_visit_index = first_route["node_visit_indices"][
+				first_event.location_id
+			][0]
+		first_node = first_route["node_metadata"][first_visit_index]
 		second_vehicle = second_route_id
 		if first_node["incoming_edge"] is None:
 			braking_time = 0.0
 		else:
-			braking_time = braking_times.get(
-				first_event.location_id,
-				{},
-			).get(second_vehicle)
-			if braking_time is None:
-				raise KeyError(
-					f"No braking time for node {first_event.location_id} and "
-					f"route {second_vehicle!r}"
-				)
+			second_route = route_data[second_vehicle]
+			second_visit_index = second_event.visit_index
+			if second_visit_index is None:
+				second_visit_index = second_route["node_visit_indices"][
+					second_event.location_id
+				][0]
+			braking_time = second_route["node_metadata"][
+				second_visit_index
+			]["braking_time"]
 			braking_time *= HEADWAY_TIME_SAFETY_FACTOR
 		incoming_speed_limit = first_node["incoming_speed_limit"] or 0.0
 		clearance_time = (
@@ -1014,7 +1868,12 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			return base
 		if first_node["switch"]:
 			second_route = route_data[second_route_id]
-			second_node = second_route["node_metadata"][second_event.node]
+			second_visit_index = second_event.visit_index
+			if second_visit_index is None:
+				second_visit_index = second_route["node_visit_indices"][
+					second_event.location_id
+				][0]
+			second_node = second_route["node_metadata"][second_visit_index]
 			different_edges = (
 				first_node["incoming_edge"] != second_node["incoming_edge"]
 				or first_node["outgoing_edge"] != second_node["outgoing_edge"]
@@ -1034,10 +1893,27 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	def time_at(route, node):
 		if route["start_time"] is None or route["end_time"] is None:
 			return None
+		visit_indices = route["node_visit_indices"].get(node, ())
+		visit_index = visit_indices[0] if visit_indices else 0
+		return time_at_visit(route, visit_index)
+
+	def time_at_visit(route, visit_index):
+		if route["start_time"] is None or route["end_time"] is None:
+			return None
 		total = max(len(route["nodes"]) - 1, 1)
-		fraction = route["distance"].get(node, 0) / total
+		fraction = visit_index / total
 		elapsed = route["end_time"] - route["start_time"]
 		return int(round(route["start_time"] + elapsed * fraction))
+
+	def first_visit_index(route, node, minimum=0):
+		return next(
+			(
+				visit_index
+				for visit_index in route["node_visit_indices"].get(node, ())
+				if visit_index >= minimum
+			),
+			None,
+		)
 
 	def add_event(
 		event_type,
@@ -1048,7 +1924,15 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 		earliest_time=None,
 		latest_time=None,
 		endpoint_type="station",
+		visit_index=None,
 	):
+		def optional_seconds(value):
+			if value is None or pd.isna(value):
+				return None
+			if isinstance(value, str) and not value.strip():
+				return None
+			return schedule_seconds(value)
+
 		event_id = len(Events)
 		is_initial = (
 			str(route_id).strip() in initial_routes
@@ -1057,21 +1941,9 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				and str(related_route_id).strip() in initial_routes
 			)
 		)
-		initial_seconds = (
-			time_to_seconds(initial_time)
-			if is_initial and initial_time is not None
-			else None
-		)
-		earliest_seconds = (
-			time_to_seconds(earliest_time)
-			if earliest_time is not None
-			else None
-		)
-		latest_seconds = (
-			time_to_seconds(latest_time)
-			if latest_time is not None
-			else None
-		)
+		initial_seconds = optional_seconds(initial_time) if is_initial else None
+		earliest_seconds = optional_seconds(earliest_time)
+		latest_seconds = optional_seconds(latest_time)
 		item = event(
 			event_id,
 			is_initial,
@@ -1085,6 +1957,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			related_route_id=related_route_id,
 			node=node,
 			endpoint_type=endpoint_type,
+			visit_index=visit_index,
 		)
 		item.window_min = earliest_seconds
 		item.window_max = latest_seconds
@@ -1166,26 +2039,41 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	V_departure = []
 	V_arrival = []
 	station_activity_events = []
+	run_through_event_by_visit = {
+		route_key: {} for route_key in route_data
+	}
 	missing_terminal_platform_nodes = []
 	for route_key, route in route_data.items():
 		graph = route["graph"]
 		platform_station_nodes = {}
-		for node in route["nodes"]:
+		for node in dict.fromkeys(route["nodes"]):
 			attributes = graph.nodes[graph_node(graph, node)]
 			retained_value = attributes.get("retained_for", ())
 			retained = {
 				marker.strip()
 				for marker in retained_value.split(",")
 			} if isinstance(retained_value, str) else set(retained_value)
-			if not retained & {"platform_edge", "platform_end"}:
-				continue
-			for station in station_names(graph, node):
-				platform_station_nodes.setdefault(station, []).append(node)
+			if retained & {"platform_edge", "platform_end"}:
+				for station in station_names(graph, node):
+					platform_station_nodes.setdefault(station, []).append(node)
 		for station, candidates in platform_station_nodes.items():
 			platform_station_nodes[station] = sorted(
-				candidates,
-				key=lambda node: route["distance"].get(node, float("inf")),
+				dict.fromkeys(candidates),
+				key=lambda node: route["node_visit_indices"][node][0],
 			)
+		station_stop_records = {}
+		for stop in graph.graph.get("station_stops", ()):
+			stop_station = key(stop.get("station"))
+			stop_node = stop.get("stopping_node_id")
+			if not stop_station or stop_node is None:
+				continue
+			stop_node = int(stop_node)
+			if stop_node not in route["node_visit_indices"]:
+				continue
+			station_stop_records.setdefault(stop_station, []).append({
+				"node_id": stop_node,
+				"platform": str(stop.get("platform") or "").strip().casefold(),
+			})
 		final_station = (
 			key(route["rows"].iloc[-1]["station"])
 			if (
@@ -1208,18 +2096,127 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			if row.endpoint_type != "station":
 				continue
 			rows_by_station.setdefault(key(row.station), []).append(row)
+
+		row_visit_indices = {}
+		schedule_cursor = 0
+		last_group_key = None
+		last_group_visit_index = None
+		for row in route["rows"].itertuples():
+			if row.endpoint_type == "node":
+				node = row.node_id
+				group_key = ("node", row.Index)
+			elif row.endpoint_type == "station":
+				event_type = str(row.event).strip().casefold()
+				if event_type in {
+					"pass through",
+					"pass_through",
+					"run_through",
+				}:
+					node = _pass_through_node_for_row(graph, row)
+					group_key = ("pass_through", row.Index)
+				else:
+					station = key(row.station)
+					candidates = list(dict.fromkeys(
+						station_nodes.get(station, ())
+					))
+					if not candidates:
+						raise ValueError(
+							f"Train {route_key!r} has no routed station "
+							f"node for scheduled event at {row.station!r}"
+						)
+					stop_records = station_stop_records.get(station, ())
+					row_platform = getattr(row, "platform_or_edge", None)
+					if row_platform is not None and pd.isna(row_platform):
+						row_platform = None
+					row_platform = (
+						str(row_platform).strip().casefold()
+						if row_platform
+						else None
+					)
+					if (
+						row_platform
+						and row_platform.startswith("[")
+						and row_platform.endswith("]")
+					):
+						row_platform = row_platform[1:-1].strip()
+					if row_platform:
+						platform_matches = [
+							record
+							for record in stop_records
+							if record["platform"] == row_platform
+						]
+						if platform_matches:
+							stop_records = platform_matches
+					node = next(
+						(
+							record["node_id"]
+							for record in stop_records
+							if first_visit_index(
+								route,
+								record["node_id"],
+								schedule_cursor,
+							) is not None
+						),
+						None,
+					)
+					if node is None:
+						node = (
+							candidates[1]
+							if (
+								station == final_station
+								and len(candidates) >= 2
+							)
+							else candidates[0]
+						)
+					group_key = ("station_call", station)
+			else:
+				continue
+
+			if group_key == last_group_key:
+				visit_index = last_group_visit_index
+			else:
+				visit_index = first_visit_index(
+					route,
+					node,
+					schedule_cursor,
+				)
+				if visit_index is None:
+					raise ValueError(
+						f"Schedule endpoint node {node!r} has no remaining "
+						f"visit on route {route_key!r}"
+					)
+				schedule_cursor = visit_index + 1
+				last_group_key = group_key
+				last_group_visit_index = visit_index
+			row_visit_indices[row.Index] = visit_index
+
+		route["row_visit_indices"] = row_visit_indices
 		route_stations = list(station_nodes)
-		for station_index, station in enumerate(route_stations):
-			candidates = station_nodes[station]
-			node = (
-				candidates[1]
-				if station == final_station and len(candidates) >= 2
-				else candidates[0]
-			)
+		route_stations.extend(
+			station for station in rows_by_station
+			if station not in station_nodes
+		)
+		for station in route_stations:
+			candidates = station_nodes.get(station, [])
 			rows = rows_by_station.get(station, [])
 			for row in rows:
 				event_type = str(row.event).strip().casefold()
-				target = V_departure if event_type in {"depart", "departure"} else V_arrival
+				if event_type in {"pass through", "pass_through", "run_through"}:
+					event_type = "pass_through"
+					target = V_run_through
+				else:
+					if not candidates:
+						raise ValueError(
+							f"Train {route_key!r} has no routed station "
+							f"node for scheduled event at {row.station!r}"
+						)
+					target = (
+						V_departure
+						if event_type in {"depart", "departure"}
+						else V_arrival
+					)
+				visit_index = row_visit_indices[row.Index]
+				node = route["nodes"][visit_index]
 				event_id = add_event(
 					event_type,
 					route_key,
@@ -1227,33 +2224,53 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 					row.time,
 					earliest_time=row.earliest_time,
 					latest_time=row.latest_time,
+					visit_index=visit_index,
 				)
 				target.append(event_id)
+				if event_type == "pass_through":
+					run_through_event_by_visit[route_key].setdefault(
+						visit_index,
+						event_id,
+					)
 				station_activity_events.append({
 					"route": route_key,
 					"station": station,
-					"event_type": event_type,
+					"event_type": (
+						"run_through"
+						if event_type == "pass_through"
+						else event_type
+					),
 					"event_id": event_id,
+					"visit_index": visit_index,
 				})
-			if not rows:
-				event_id = add_event(
-					"run_through",
-					route_key,
-					node,
-					time_at(route, node),
-				)
-				V_run_through.append(event_id)
-				station_activity_events.append({
-					"route": route_key,
-					"station": station,
-					"event_type": "run_through",
-					"event_id": event_id,
-				})
+			if not rows and candidates:
+				node = candidates[0]
+				for visit_index in route["node_visit_indices"].get(node, ()):
+					event_id = add_event(
+						"run_through",
+						route_key,
+						node,
+						time_at_visit(route, visit_index),
+						visit_index=visit_index,
+					)
+					V_run_through.append(event_id)
+					run_through_event_by_visit[route_key].setdefault(
+						visit_index,
+						event_id,
+					)
+					station_activity_events.append({
+						"route": route_key,
+						"station": station,
+						"event_type": "run_through",
+						"event_id": event_id,
+						"visit_index": visit_index,
+					})
 		for row in route["rows"].itertuples():
 			if row.endpoint_type != "node":
 				continue
 			node = row.node_id
-			if node not in route["distance"]:
+			visit_index = row_visit_indices[row.Index]
+			if node not in route["node_visit_indices"]:
 				raise ValueError(
 					f"Schedule endpoint node {node!r} is not on route "
 					f"{route_key!r}"
@@ -1272,6 +2289,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				earliest_time=row.earliest_time,
 				latest_time=row.latest_time,
 				endpoint_type="node",
+				visit_index=visit_index,
 			)
 			target.append(event_id)
 			station_activity_events.append({
@@ -1279,24 +2297,32 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				"station": str(row.station),
 				"event_type": event_type,
 				"event_id": event_id,
+				"visit_index": visit_index,
 			})
 
 	route_node_events = {}
 	for route_key, route in route_data.items():
 		route_node_events[route_key] = {}
 		route_nodes = list(route["nodes"])
-		for edge in route["edges"]:
-			for node in (edge["origin"], edge["destination"]):
-				if node not in route_nodes:
-					route_nodes.append(node)
-		for node in route_nodes:
+		for visit_index, node in enumerate(route_nodes):
+			run_through_event_id = run_through_event_by_visit[
+				route_key
+			].get(visit_index)
+			if run_through_event_id is not None:
+				# A run-through is the route's time at this node visit; reuse
+				# its event variable instead of creating a duplicate timestamp.
+				route_node_events[route_key][visit_index] = (
+					run_through_event_id
+				)
+				continue
 			event_id = add_event(
 				"route_node",
 				route_key,
 				node,
-				time_at(route, node),
+				time_at_visit(route, visit_index),
+				visit_index=visit_index,
 			)
-			route_node_events[route_key][node] = event_id
+			route_node_events[route_key][visit_index] = event_id
 
 	for route_key, route in route_data.items():
 		if route_key in initial_routes:
@@ -1309,7 +2335,9 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			if item.window_min is None or item.window_max is None:
 				continue
 			bounded_events.append((
-				route["distance"].get(item.location_id, 0),
+				item.visit_index
+				if item.visit_index is not None
+				else first_visit_index(route, item.location_id, 0) or 0,
 				item.window_min,
 				item.window_max,
 			))
@@ -1319,21 +2347,13 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				for station in station_names(route["graph"], node):
 					station_nodes.setdefault(station, []).append(node)
 			for row in route["rows"].itertuples():
-				if row.endpoint_type == "node":
-					node = row.node_id
-					if node not in route["distance"]:
-						raise ValueError(
-							f"Schedule endpoint node {node!r} is not on "
-							f"route {route_key!r}"
-						)
-				else:
-					station = key(row.station)
-					candidates = station_nodes.get(station, [])
-					if not candidates:
-						continue
-					node = candidates[0]
+				if pd.isna(row.earliest_time) or pd.isna(row.latest_time):
+					continue
+				visit_index = route["row_visit_indices"].get(row.Index)
+				if visit_index is None:
+					continue
 				bounded_events.append((
-					route["distance"].get(node, 0),
+					visit_index,
 					time_to_seconds(row.earliest_time),
 					time_to_seconds(row.latest_time),
 				))
@@ -1370,9 +2390,30 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 					or item.window_max is None
 				)
 			):
-				distance = route["distance"].get(item.location_id, 0)
-				item.window_min = interpolated_window(distance, 1)
-				item.window_max = interpolated_window(distance, 2)
+				visit_index = item.visit_index
+				if visit_index is None:
+					visit_index = first_visit_index(
+						route,
+						item.location_id,
+						0,
+					) or 0
+				item.window_min = interpolated_window(visit_index, 1)
+				item.window_max = interpolated_window(visit_index, 2)
+
+	unbounded_events = [
+		item for item in Events
+		if item.initial_time is None
+		and (item.window_min is None or item.window_max is None)
+	]
+	if unbounded_events:
+		details = ", ".join(
+			f"route {item.route_id!r} event {item.event_id}"
+			for item in unbounded_events[:10]
+		)
+		raise ValueError(
+			"Optimizer events have neither baseline times nor complete time "
+			f"windows: {details}"
+		)
 
 	services = []
 	for route_id, route in route_data.items():
@@ -1381,10 +2422,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			if item["route"] == route_id
 		]
 		route_events.sort(
-			key=lambda item: route["distance"].get(
-				Events[item["event_id"]].location_id,
-				float("inf"),
-			)
+			key=lambda item: item["visit_index"]
 		)
 		departures = [
 			item["event_id"] for item in route_events
@@ -1403,12 +2441,12 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			"departure_event": (
 				departures[0]
 				if departures
-				else route_node_events[route_id][route_nodes[0]]
+				else route_node_events[route_id][0]
 			),
 			"arrival_event": (
 				arrivals[-1]
 				if arrivals
-				else route_node_events[route_id][route_nodes[-1]]
+				else route_node_events[route_id][len(route_nodes) - 1]
 			),
 		})
 	T_initial = [
@@ -1424,55 +2462,58 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	E_running = []
 	for route_key, route in route_data.items():
 		graph = route["graph"]
-		activity_events_by_node = {}
+		activity_events_by_visit = {}
 		for activity in station_activity_events:
 			if activity["route"] != route_key:
 				continue
 			item = Events[activity["event_id"]]
-			activity_events_by_node.setdefault(
-				item.location_id,
+			activity_events_by_visit.setdefault(
+				activity["visit_index"],
 				{},
 			)[activity["event_type"]] = item.event_id
-		for edge in route["edges"]:
-			origin_stations = station_names(graph, edge["origin"])
-			destination_stations = station_names(graph, edge["destination"])
-			origin_id = route_node_events[route_key][edge["origin"]]
-			origin_graph_node = graph_node(graph, edge["origin"])
-			origin_node_id = graph.nodes[origin_graph_node].get(
-				"node_id",
-				edge["origin"],
+		for edge_index, edge in enumerate(route["edges"]):
+			origin_visit_index = edge_index
+			destination_visit_index = edge_index + 1
+			if (
+				route["nodes"][origin_visit_index] != edge["origin"]
+				or route["nodes"][destination_visit_index]
+				!= edge["destination"]
+			):
+				raise ValueError(
+					f"Route {route_key!r} edge {edge_index} does not match "
+					"its ordered node visits"
+				)
+			origin_route_event = route_node_events[route_key][
+				origin_visit_index
+			]
+			origin_activity = activity_events_by_visit.get(
+				origin_visit_index,
+				{},
 			)
-			origin_activity = activity_events_by_node.get(origin_node_id, {})
 			origin_id = origin_activity.get(
 				"depart",
 				origin_activity.get(
 					"departure",
-					origin_activity.get("run_through", origin_id),
+					origin_activity.get("run_through", origin_route_event),
 				),
 			)
-			destination_id = route_node_events[route_key][edge["destination"]]
-			destination_graph_node = graph_node(graph, edge["destination"])
-			destination_node_id = graph.nodes[destination_graph_node].get(
-				"node_id",
-				edge["destination"],
-			)
-			destination_activity = activity_events_by_node.get(
-				destination_node_id,
+			destination_route_event = route_node_events[route_key][
+				destination_visit_index
+			]
+			destination_activity = activity_events_by_visit.get(
+				destination_visit_index,
 				{},
 			)
 			destination_id = destination_activity.get(
 				"arrive",
 				destination_activity.get(
 					"arrival",
-					destination_activity.get("run_through", destination_id),
+					destination_activity.get(
+						"run_through",
+						destination_route_event,
+					),
 				),
 			)
-			if (
-				origin_stations & destination_stations
-				and origin_id != route_node_events[route_key][edge["origin"]]
-				and destination_id != route_node_events[route_key][edge["destination"]]
-			):
-				continue
 			E_running.append((
 				origin_id,
 				destination_id,
@@ -1484,10 +2525,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 			if item["route"] == route_key
 		]
 		route_events.sort(
-			key=lambda item: route_data[route_key]["distance"].get(
-				Events[item["event_id"]].location_id,
-				float("inf"),
-			)
+			key=lambda item: item["visit_index"]
 		)
 		for arrival in route_events:
 			if arrival["event_type"] not in {"arrive", "arrival"}:
@@ -1496,13 +2534,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 				item for item in route_events
 				if item["station"] == arrival["station"]
 				and item["event_type"] in {"depart", "departure"}
-				and route_data[route_key]["distance"].get(
-					Events[item["event_id"]].location_id,
-					float("inf"),
-				) >= route_data[route_key]["distance"].get(
-					Events[arrival["event_id"]].location_id,
-					float("inf"),
-				)
+				and item["visit_index"] == arrival["visit_index"]
 			]
 			if departures:
 				E_dwell.append((
@@ -1513,23 +2545,17 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	headway_event_ids = list(V_departure) + list(V_arrival)
 	excluded_first_station_events = set()
 	for route_key, route in route_data.items():
-		station_nodes = {}
-		for node in route["nodes"]:
+		first_station_visits = {}
+		for visit_index, node in enumerate(route["nodes"]):
 			for station in station_names(route["graph"], node):
-				retained = markers(route["graph"], node)
-				if retained:
-					station_nodes.setdefault(station, []).append(node)
-		for candidates in station_nodes.values():
-			candidates.sort(
-				key=lambda node: route["distance"].get(node, float("inf"))
-			)
-			if candidates:
-				excluded_first_station_events.add(
-					route_node_events[route_key][candidates[0]]
-				)
+				if markers(route["graph"], node):
+					first_station_visits.setdefault(station, visit_index)
+		excluded_first_station_events.update(
+			route_node_events[route_key][visit_index]
+			for visit_index in first_station_visits.values()
+		)
 		headway_event_ids.extend(
-			event_id
-			for node, event_id in route_node_events[route_key].items()
+			event_id for event_id in route_node_events[route_key].values()
 			if event_id not in excluded_first_station_events
 		)
 	headway_event_ids = sorted(set(headway_event_ids))
@@ -1544,14 +2570,19 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 		)
 	]
 	event_count = len(Events)
-	headway_time_min = np.full((event_count, event_count), -M)
+	headway_time_min = {}
 	for first_event_id, second_event_id in E_headway:
 		first_event = Events[first_event_id]
 		second_event = Events[second_event_id]
 		value = headway_value(first_event, second_event)
 		reverse_value = headway_value(second_event, first_event)
-		headway_time_min[first_event_id, second_event_id] = value
-		headway_time_min[second_event_id, first_event_id] = reverse_value
+		headway_time_min[(first_event_id, second_event_id)] = value
+		headway_time_min[(second_event_id, first_event_id)] = reverse_value
+	connection_constraints = connection_constraints_from_route_graphs(
+		route_graphs,
+		station_activity_events,
+		Events,
+	)
 	E_travel = E_running
 	V_initial = [
 		item.event_id for item in Events if item.is_initial
@@ -1575,50 +2606,26 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 	event_count = len(Events)
 	I = tuple(range(event_count))
 	pi = np.zeros(event_count)
-	s = np.zeros(event_count)
-	t = np.zeros(event_count)
 	tw_min = np.full(event_count, -M)
 	tw_max = np.full(event_count, M)
 	for item in Events:
-		s[item.event_id] = item.location_id
-		t[item.event_id] = item.service_id_internal
 		if item.initial_time is not None:
 			pi[item.event_id] = item.initial_time
 		if item.window_min is not None:
 			tw_min[item.event_id] = item.window_min
 		if item.window_max is not None:
 			tw_max[item.event_id] = item.window_max
-	q = np.equal.outer(s, s).astype(float)
-	l = np.equal.outer(t, t).astype(float)
-	priority_by_event = np.array([
-		train_priorities.get(str(item.route_id).strip(), 0.0)
-		for item in Events
-	])
-	p = (
-		priority_by_event[:, np.newaxis]
-		> priority_by_event[np.newaxis, :]
-	).astype(float)
-	running_time_max = np.full(
-		(event_count, event_count, len(T)),
-		M,
-	)
-	running_time_min = np.full(
-		(event_count, event_count, len(T)),
-		-M,
-	)
-	dwell_time_max = np.full(
-		(event_count, event_count, len(T)),
-		M,
-	)
-	dwell_time_min = np.full(
-		(event_count, event_count, len(T)),
-		-M,
-	)
+	running_time_max = {}
+	running_time_min = {}
+	dwell_time_max = {}
+	dwell_time_min = {}
 	rho = np.zeros((event_count, len(T)))
 	populate_running_times(
+		running_time_file=running_time_file,
 		events=Events,
 		edges=E_running,
 		services=T,
+		running_time_frame=running_time_frame,
 	)
 	populate_dwell_times(
 		route_data_file=route_data_file,
@@ -1632,6 +2639,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 		events=Events,
 		services=T,
 		route_graphs=route_graphs,
+		filter_schedules_to_services=filter_schedules_to_route_graphs,
 	)
 	return {
 		"route_graphs": route_graphs,
@@ -1655,6 +2663,7 @@ def load_and_populate_route_events(route_graph_file="case_study_route_graphs.pkl
 		"startup_travel_times": startup_travel_times,
 		"braking_times": braking_times,
 		"headway_time_min": headway_time_min,
+		"connection_constraints": connection_constraints,
 		"I": I,
 		"event_times_are_variables": True,
 	}
@@ -1694,148 +2703,14 @@ def populate_events(event_definitions):
 
 	return Events, V_initial, V_additional
 
-def populate_priority_matrix(train_services=None, priority_matrix=None):
-	"""Set priority for every ordered pair of train services.
-
-	For train services ``i`` and ``j``, ``p[i, j]`` is one when the priority
-	of the service whose ``internal_id`` is ``i`` is greater than the priority
-	of the service whose ``internal_id`` is ``j``. All other entries are reset
-	to zero before the comparison.
-	"""
-	if train_services is None:
-		train_services = T
-	if priority_matrix is None:
-		priority_matrix = p
-
-	priority_matrix.fill(0)
-	for train_i in train_services:
-		internal_id_i = train_i["internal_id"]
-		priority_i = train_i["priority"]
-		for train_j in train_services:
-			internal_id_j = train_j["internal_id"]
-			priority_matrix[internal_id_i, internal_id_j] = int(
-				priority_i > train_j["priority"]
-			)
-
-	return priority_matrix
-
-def populate_event_locations(events=None, location_array=None):
-	"""Set the location of each event at the index of its event ID."""
-	global s
-
-	if events is None:
-		events = Events
-	if location_array is None:
-		required_size = max(
-			(event_item.event_id for event_item in events),
-			default=-1,
-		) + 1
-		if required_size > len(s):
-			s = np.zeros(required_size)
-		location_array = s
-
-	location_array.fill(0)
-	for event_item in events:
-		event_id = event_item.event_id
-		if not isinstance(event_id, (int, np.integer)) or event_id < 0:
-			raise ValueError(
-				f"Event ID {event_id!r} must be a non-negative integer"
-			)
-		if event_id >= len(location_array):
-			raise IndexError(
-				f"Event ID {event_id} is outside the location array"
-			)
-		location_array[event_id] = event_item.location_id
-
-	return location_array
-
-def populate_event_services(events=None, service_array=None):
-	"""Set the internal train service of each event at its event ID index."""
-	global t
-
-	if events is None:
-		events = Events
-	if service_array is None:
-		required_size = max(
-			(event_item.event_id for event_item in events),
-			default=-1,
-		) + 1
-		if required_size > len(t):
-			t = np.zeros(required_size)
-		service_array = t
-
-	service_array.fill(0)
-	for event_item in events:
-		event_id = event_item.event_id
-		if not isinstance(event_id, (int, np.integer)) or event_id < 0:
-			raise ValueError(
-				f"Event ID {event_id!r} must be a non-negative integer"
-			)
-		if event_id >= len(service_array):
-			raise IndexError(
-				f"Event ID {event_id} is outside the service array"
-			)
-		service_array[event_id] = event_item.service_id_internal
-
-	return service_array
-
-def populate_q(location_array=None, same_location_matrix=None):
-	"""Set q[i, j] to one when events i and j have the same location."""
-	global q
-
-	if location_array is None:
-		location_array = s
-	location_array = np.asarray(location_array)
-	if location_array.ndim != 1:
-		raise ValueError("The location array must be one-dimensional")
-
-	required_shape = (len(location_array), len(location_array))
-	if same_location_matrix is None:
-		if q.shape != required_shape:
-			q = np.zeros(required_shape)
-		same_location_matrix = q
-	elif same_location_matrix.shape != required_shape:
-		raise ValueError(
-			f"The q matrix must have shape {required_shape}, "
-			f"not {same_location_matrix.shape}"
-		)
-
-	same_location_matrix[:] = (
-		location_array[:, np.newaxis] == location_array[np.newaxis, :]
-	)
-	return same_location_matrix
-
-def populate_l(service_array=None, same_service_matrix=None):
-	"""Set l[i, j] to one when events i and j use the same train service."""
-	global l
-
-	if service_array is None:
-		service_array = t
-	service_array = np.asarray(service_array)
-	if service_array.ndim != 1:
-		raise ValueError("The service array must be one-dimensional")
-
-	required_shape = (len(service_array), len(service_array))
-	if same_service_matrix is None:
-		if l.shape != required_shape:
-			l = np.zeros(required_shape)
-		same_service_matrix = l
-	elif same_service_matrix.shape != required_shape:
-		raise ValueError(
-			f"The l matrix must have shape {required_shape}, "
-			f"not {same_service_matrix.shape}"
-		)
-
-	same_service_matrix[:] = (
-		service_array[:, np.newaxis] == service_array[np.newaxis, :]
-	)
-	return same_service_matrix
-
 def populate_running_times(
-	running_time_file="running_time_between_nodes.parquet",
+	running_time_file=(
+		INTERNAL_RUNNING_TIME_DIR / "running_time_between_nodes.parquet"
+	),
 	events=None,
 	edges=None,
 	services=None,
+	running_time_frame=None,
 ):
 	"""Populate minimum and maximum running times for route edges."""
 	global running_time_min, running_time_max
@@ -1857,7 +2732,9 @@ def populate_running_times(
 		for service in services
 	}
 	times = {}
-	for row in pd.read_parquet(running_time_file).to_dict("records"):
+	if running_time_frame is None:
+		running_time_frame = pd.read_parquet(running_time_file)
+	for row in running_time_frame.to_dict("records"):
 		try:
 			train_id = str(row["Train ID"]).strip()
 			origin = int(row["Origin Node"])
@@ -1873,9 +2750,9 @@ def populate_running_times(
 			)
 		times[(train_id, origin, destination)] = minimum
 
-	running_time_min.fill(-M)
-	running_time_max.fill(M)
-	for edge_index, (first_id, second_id) in enumerate(edges):
+	running_time_min.clear()
+	running_time_max.clear()
+	for first_id, second_id in edges:
 		first = event_by_id[first_id]
 		second = event_by_id[second_id]
 		route_id = str(first.route_id).strip()
@@ -1883,14 +2760,6 @@ def populate_running_times(
 		if service_id is None:
 			continue
 		key = (route_id, int(first.location_id), int(second.location_id))
-		if key not in times:
-			reverse_key = (route_id, key[2], key[1])
-			if reverse_key in times:
-				first_id, second_id = second_id, first_id
-				edges[edge_index] = (first_id, second_id)
-				first = event_by_id[first_id]
-				second = event_by_id[second_id]
-				key = reverse_key
 		if key not in times:
 			raise KeyError(
 				f"No running time for route {route_id!r}, "
@@ -1903,17 +2772,17 @@ def populate_running_times(
 			raise KeyError(
 				f"No running-time supplement for route type {route_type!r}"
 			) from error
-		running_time_min[first_id, second_id, service_id] = (
+		running_time_min[(first_id, second_id, service_id)] = (
 			times[key] * supplement
 		)
-		running_time_max[first_id, second_id, service_id] = (
+		running_time_max[(first_id, second_id, service_id)] = (
 			times[key] * RUNNING_TIME_MAX_FACTOR
 		)
 	return running_time_min, running_time_max
 
 
 def populate_dwell_times(
-	route_data_file="route_data.csv",
+	route_data_file=INPUT_ROLLING_STOCK_DIR / "route_data.csv",
 	events=None,
 	edges=None,
 	services=None,
@@ -1925,6 +2794,10 @@ def populate_dwell_times(
 	services = T if services is None else services
 	route_ids = {
 		str(service["external_id"]).strip(): service["internal_id"]
+		for service in services
+	}
+	route_types = {
+		str(service["external_id"]).strip(): service.get("route_type")
 		for service in services
 	}
 	with Path(route_data_file).open(
@@ -1959,48 +2832,67 @@ def populate_dwell_times(
 				f"Invalid stop duration for route {route_id!r}"
 			) from error
 
-	dwell_time_min.fill(-M)
-	dwell_time_max.fill(M)
+	dwell_time_min.clear()
+	dwell_time_max.clear()
 	event_by_id = {item.event_id: item for item in events}
 	for first_id, second_id in edges:
 		route_id = str(event_by_id[first_id].route_id).strip()
 		service_id = route_ids.get(route_id)
-		if service_id is None or route_id not in dwell_by_route:
+		if service_id is None:
 			continue
-		minimum = dwell_by_route[route_id]
-		if not np.isfinite(minimum) or minimum < 0:
+		route_type = _route_type_category(
+			route_types.get(route_id, "")
+		)
+		minimum = MINIMUM_DWELL_TIME_BY_ROUTE_TYPE.get(route_type)
+		if minimum is None:
+			minimum = dwell_by_route.get(route_id)
+		if minimum is not None and (
+			not np.isfinite(minimum) or minimum < 0
+		):
 			raise ValueError(
 				f"Invalid dwell time {minimum!r} for route {route_id!r}"
 			)
-		dwell_time_min[first_id, second_id, service_id] = minimum
-		dwell_time_max[first_id, second_id, service_id] = (
-			minimum * DWELL_TIME_MAX_FACTOR
+		if minimum is not None:
+			dwell_time_min[(first_id, second_id, service_id)] = minimum
+		dwell_time_max[(first_id, second_id, service_id)] = (
+			MAXIMUM_DWELL_TIME_SECONDS
 		)
 	return dwell_time_min, dwell_time_max
 
 
 def populate_rho(
-	existing_schedule_file="existing_rail_routes.csv",
-	additional_schedule_file: str | Path = "new_rail_routes.csv",
+	existing_schedule_file=INPUT_SCHEDULES_DIR / "existing_rail_routes.csv",
+	additional_schedule_file: str | Path = (
+		INPUT_SCHEDULES_DIR / "new_rail_routes.csv"
+	),
 	events=None,
 	services=None,
 	route_graphs=None,
+	filter_schedules_to_services=False,
 ):
 	"""Populate rho from the station stops in both schedule files."""
 	global rho
 	events = Events if events is None else events
 	services = T if services is None else services
-	schedule_ids = set()
-	for filename in (existing_schedule_file, additional_schedule_file):
-		schedule = load_train_schedule(filename)
-		schedule_ids.update(
-			str(train_id).strip()
-			for train_id in schedule["train_id"]
-		)
 	service_by_route = {
 		str(service["external_id"]).strip(): service["internal_id"]
 		for service in services
 	}
+	service_route_ids = set(service_by_route)
+	schedule_ids = set()
+	for filename in (existing_schedule_file, additional_schedule_file):
+		schedule = load_train_schedule(filename)
+		if filter_schedules_to_services:
+			route_ids = schedule["train_id"].map(
+				lambda value: str(value).strip()
+			)
+			schedule = schedule.loc[
+				route_ids.isin(service_route_ids)
+			]
+		schedule_ids.update(
+			str(train_id).strip()
+			for train_id in schedule["train_id"]
+		)
 	missing_routes = schedule_ids - set(service_by_route)
 	if missing_routes:
 		raise KeyError(
@@ -2028,6 +2920,13 @@ def populate_rho(
 				additional_schedule_file,
 			):
 				schedule = load_train_schedule(schedule_file)
+				if filter_schedules_to_services:
+					route_ids = schedule["train_id"].map(
+						lambda value: str(value).strip()
+					)
+					schedule = schedule.loc[
+						route_ids.isin(service_route_ids)
+					]
 				rows = schedule[
 					schedule["train_id"].map(lambda value: str(value).strip()) == route_id
 				]
@@ -2101,29 +3000,41 @@ def validate_solution_event_order(
 		raise ValueError("Cannot validate event order because no solution exists")
 	events = Events if events is None else events
 	route_graphs = {} if route_graphs is None else route_graphs
+	events_by_route_and_visit = {}
 	events_by_route_and_node = {}
 	for item in events:
 		route_id = str(item.route_id).strip()
-		events_by_route_and_node.setdefault(
-			(route_id, int(item.location_id)),
-			[],
-		).append(item)
+		if item.visit_index is not None:
+			events_by_route_and_visit.setdefault(
+				(route_id, int(item.visit_index)),
+				[],
+			).append(item)
+		else:
+			events_by_route_and_node.setdefault(
+				(route_id, int(item.location_id)),
+				[],
+			).append(item)
 
-	def movement_events(node_events):
-		operational_events = [
-			item for item in node_events
-			if item.event_type in {
-				"run_through",
-				"arrive",
-				"arrival",
-				"depart",
-				"departure",
-			}
-		]
-		return operational_events or [
-			item for item in node_events
-			if item.event_type == "route_node"
-		]
+	def movement_events(node_events, event_type_groups):
+		for event_types in event_type_groups:
+			matching_events = [
+				item for item in node_events
+				if item.event_type in event_types
+			]
+			if matching_events:
+				return matching_events
+		return []
+
+	incoming_event_types = (
+		{"arrive", "arrival"},
+		{"run_through", "pass_through"},
+		{"route_node"},
+	)
+	outgoing_event_types = (
+		{"depart", "departure"},
+		{"run_through", "pass_through"},
+		{"route_node"},
+	)
 
 	violations = []
 	for route_id, graph in route_graphs.items():
@@ -2134,26 +3045,49 @@ def validate_solution_event_order(
 		]
 		if not route_nodes:
 			continue
-		node_times = {}
-		for node_id in route_nodes:
-			node_events = movement_events(
-				events_by_route_and_node.get((route_key, node_id), [])
+		incoming_times = {}
+		outgoing_times = {}
+		for visit_index, node_id in enumerate(route_nodes):
+			visit_events = events_by_route_and_visit.get(
+				(route_key, visit_index),
+				[],
 			)
-			if not node_events:
+			if not visit_events:
+				visit_events = events_by_route_and_node.get(
+					(route_key, node_id),
+					[],
+				)
+			incoming_visit_events = movement_events(
+				visit_events,
+				incoming_event_types,
+			)
+			outgoing_visit_events = movement_events(
+				visit_events,
+				outgoing_event_types,
+			)
+			if not incoming_visit_events or not outgoing_visit_events:
 				violations.append({
 					"route_id": route_key,
 					"reason": "missing route event",
 					"node": node_id,
+					"visit_index": visit_index,
 				})
 				continue
-			node_times[node_id] = [
+			incoming_times[visit_index] = [
 				(float(x[item.event_key].X), item.event_id, item.event_type)
-				for item in node_events
+				for item in incoming_visit_events
+			]
+			outgoing_times[visit_index] = [
+				(float(x[item.event_key].X), item.event_id, item.event_type)
+				for item in outgoing_visit_events
 			]
 
-		for first_node, second_node in zip(route_nodes, route_nodes[1:]):
-			first_times = node_times.get(first_node)
-			second_times = node_times.get(second_node)
+		for first_visit_index, second_visit_index in zip(
+			range(len(route_nodes) - 1),
+			range(1, len(route_nodes)),
+		):
+			first_times = outgoing_times.get(first_visit_index)
+			second_times = incoming_times.get(second_visit_index)
 			if not first_times or not second_times:
 				continue
 			first_time = max(first_times)
@@ -2162,9 +3096,11 @@ def validate_solution_event_order(
 				violations.append({
 					"route_id": route_key,
 					"reason": "event order violation",
-					"first_node": first_node,
+					"first_node": route_nodes[first_visit_index],
+					"first_visit_index": first_visit_index,
 					"first_event": first_time,
-					"second_node": second_node,
+					"second_node": route_nodes[second_visit_index],
+					"second_visit_index": second_visit_index,
 					"second_event": second_time,
 				})
 
@@ -2174,15 +3110,18 @@ def validate_solution_event_order(
 			if violation["reason"] == "missing route event":
 				details.append(
 					f"route {violation['route_id']}: missing node "
-					f"{violation['node']}"
+					f"{violation['node']} visit "
+					f"{violation['visit_index']}"
 				)
 			else:
 				details.append(
 					f"route {violation['route_id']}: node "
-					f"{violation['first_node']} event "
+					f"{violation['first_node']} visit "
+					f"{violation['first_visit_index']} event "
 					f"{violation['first_event'][1]} at "
 					f"{violation['first_event'][0]:.3f} occurs after node "
-					f"{violation['second_node']} event "
+					f"{violation['second_node']} visit "
+					f"{violation['second_visit_index']} event "
 					f"{violation['second_event'][1]} at "
 					f"{violation['second_event'][0]:.3f}"
 				)
@@ -2193,7 +3132,37 @@ def validate_solution_event_order(
 	return True
 
 
-def build_train_schedule_output(model, x, events=None, route_graphs=None):
+def warn_if_solution_event_order_invalid(
+	model,
+	x,
+	events=None,
+	route_graphs=None,
+):
+	"""Report route-order violations without blocking incumbent exports."""
+	try:
+		validate_solution_event_order(
+			model,
+			x,
+			events=events,
+			route_graphs=route_graphs,
+		)
+	except RuntimeError as error:
+		print(
+			"WARNING: Solution event-order check failed; continuing to write "
+			"incumbent outputs for diagnosis. "
+			f"{error}"
+		)
+	else:
+		print("Solution event-order check passed")
+
+
+def build_train_schedule_output(
+	model,
+	x,
+	events=None,
+	route_graphs=None,
+	event_ids=None,
+):
 	"""Build a station-only schedule report from the solved event-time variables."""
 	if model.SolCount <= 0:
 		raise ValueError("Cannot build a schedule report because no solution exists")
@@ -2201,6 +3170,7 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 		events = Events
 	if route_graphs is None:
 		route_graphs = {}
+	event_id_filter = None if event_ids is None else set(event_ids)
 
 	def route_graph(route_id):
 		graph = route_graphs.get(route_id)
@@ -2230,7 +3200,9 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 					return " / ".join(names)
 		return str(location_id)
 
-	def route_position(route_id, location_id):
+	def route_position(route_id, location_id, visit_index=None):
+		if visit_index is not None:
+			return (0, int(visit_index))
 		graph = route_graph(route_id)
 		if graph is None:
 			return (1, 0)
@@ -2260,28 +3232,91 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 
 	station_events = [
 		item for item in events
-		if item.event_type in {"arrival", "arrive", "departure", "depart"}
+		if (
+			event_id_filter is None
+			or item.event_id in event_id_filter
+		)
+		and item.event_type in {
+			"arrival",
+			"arrive",
+			"departure",
+			"depart",
+			"pass_through",
+		}
 	]
-	if not station_events:
+	if not station_events and event_id_filter is None:
 		route_node_events = {
 			(str(item.route_id), item.location_id): item
 			for item in events
 			if item.event_type == "route_node"
 		}
 		schedule_files = (
-			"existing_rail_routes.csv",
-			"additional_rail_routes.csv",
-			"new_rail_routes.csv",
+			INPUT_SCHEDULES_DIR / "existing_rail_routes.csv",
+			INPUT_SCHEDULES_DIR / "additional_rail_routes.csv",
+			INPUT_SCHEDULES_DIR / "new_rail_routes_full.csv",
+			INPUT_SCHEDULES_DIR / "new_rail_routes.csv",
 		)
 		scheduled_rows = []
 		for schedule_file in schedule_files:
 			if Path(schedule_file).exists():
 				scheduled_rows.append(load_train_schedule(schedule_file))
-				if schedule_file != "existing_rail_routes.csv":
+				if schedule_file != (
+					INPUT_SCHEDULES_DIR / "existing_rail_routes.csv"
+				):
 					break
 		for schedule_index, schedule in enumerate(scheduled_rows):
 			for row in schedule.itertuples():
 				graph = route_graph(row.train_id)
+				if row.event.casefold() in {
+					"pass through",
+					"pass_through",
+					"run_through",
+				}:
+					node_id_value = _pass_through_node_for_row(graph, row)
+					item = next(
+						(
+							item for item in events
+							if str(item.route_id).strip()
+							== str(row.train_id).strip()
+							and item.location_id == node_id_value
+							and item.event_type == "pass_through"
+						),
+						None,
+					)
+					if item is None:
+						raise ValueError(
+							f"No pass-through event exists for train "
+							f"{row.train_id!r} at {row.station!r}"
+						)
+					station_events.append({
+						"event": "pass_through",
+						"event_id": item.event_id,
+						"location_id": item.location_id,
+						"route_id": item.route_id,
+						"service_id_external": item.service_id_external,
+						"event_key": item.event_key,
+						"is_initial": schedule_index == 0,
+						"service_id_internal": item.service_id_internal,
+						"endpoint_type": "station",
+						"original_time": (
+							row.time
+							if schedule_index == 0 and not pd.isna(row.time)
+							else None
+						),
+						"window_min": (
+							row.earliest_time
+							if schedule_index == 0
+							and not pd.isna(row.earliest_time)
+							else None
+						),
+						"window_max": (
+							row.latest_time
+							if schedule_index == 0
+							and not pd.isna(row.latest_time)
+							else None
+						),
+					})
+					continue
 				if row.endpoint_type == "node":
 					node_id_value = row.node_id
 					if node_id_value not in graph.graph.get(
@@ -2409,6 +3444,11 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			if hasattr(item, "service_id_internal")
 			else item.get("service_id_internal")
 		)
+		visit_index = (
+			item.visit_index
+			if hasattr(item, "visit_index")
+			else item.get("visit_index")
+		)
 		if is_initial and original_time is not None:
 			window_min = original_time - MAX_DEVIATION
 			window_max = original_time + MAX_DEVIATION
@@ -2428,6 +3468,8 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			"event": (
 				"arrival"
 				if event_type in {"arrival", "arrive"}
+				else "pass_through"
+				if event_type in {"run_through", "pass_through"}
 				else "departure"
 			),
 			"station": station_label(
@@ -2447,6 +3489,7 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			"window_max_seconds": window_max,
 			"event_id": event_id,
 			"service_id_internal": service_id,
+			"visit_index": visit_index,
 		})
 
 	def route_sort_key(route_id):
@@ -2457,7 +3500,11 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 
 	rows.sort(key=lambda row: (
 		route_sort_key(row["route_id"]),
-		route_position(row["route_id"], row["location_id"]),
+		route_position(
+			row["route_id"],
+			row["location_id"],
+			row["visit_index"],
+		),
 		row["event_id"],
 	))
 	minimum_edges_by_route = {}
@@ -2466,21 +3513,25 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 		second = events[second_id]
 		if first.route_id != second.route_id:
 			continue
-		minimum = running_time_min[
-			first_id,
-			second_id,
-			first.service_id_internal,
-		]
+		minimum = running_time_min.get(
+			(first_id, second_id, first.service_id_internal),
+			-M,
+		)
 		minimum_edges_by_route.setdefault(
 			(str(first.route_id), first.service_id_internal),
 			[],
 		).append((
-			first.location_id,
-			second.location_id,
+			first.visit_index,
+			second.visit_index,
 			minimum,
 		))
 
-	def minimum_travel_time(route_id, service_id, origin, destination):
+	def minimum_travel_time(
+		route_id,
+		service_id,
+		origin_visit_index,
+		destination_visit_index,
+	):
 		edges = minimum_edges_by_route.get(
 			(str(route_id), service_id),
 			(),
@@ -2489,13 +3540,13 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 		started = False
 		for edge_origin, edge_destination, minimum in edges:
 			if not started:
-				if edge_origin != origin:
+				if edge_origin != origin_visit_index:
 					continue
 				started = True
 			if not np.isfinite(minimum) or minimum < 0:
 				return np.nan
 			total += minimum
-			if edge_destination == destination:
+			if edge_destination == destination_visit_index:
 				return total
 		return np.nan
 
@@ -2511,7 +3562,7 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			last_scheduled_departure[route_id] = row
 			if (
 				arrival is not None
-				and arrival["location_id"] == row["location_id"]
+				and arrival["visit_index"] == row["visit_index"]
 			):
 				row["travel_time_seconds"] = (
 					row["time_seconds"] - arrival["time_seconds"]
@@ -2525,7 +3576,9 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			)
 			continue
 		departure = last_departure.get(route_id)
-		if departure is None or departure["location_id"] == row["location_id"]:
+		if departure is None or (
+			departure["visit_index"] == row["visit_index"]
+		):
 			row["travel_time_seconds"] = np.nan
 			row["minimum_travel_time_seconds"] = np.nan
 		else:
@@ -2535,9 +3588,14 @@ def build_train_schedule_output(model, x, events=None, route_graphs=None):
 			row["minimum_travel_time_seconds"] = minimum_travel_time(
 				route_id,
 				row["service_id_internal"],
-				departure["location_id"],
-				row["location_id"],
+				departure["visit_index"],
+				row["visit_index"],
 			)
+		if row["event"] == "pass_through":
+			row["cumulative_scheduled_travel_time_seconds"] = (
+				cumulative_scheduled_travel_time.get(route_id, np.nan)
+			)
+			continue
 		last_arrival[route_id] = row
 		scheduled_departure = last_scheduled_departure.get(route_id)
 		if (
@@ -2688,15 +3746,30 @@ def _horizontal_train_schedule(schedule):
 	return output
 
 
-def export_train_schedule_csv(schedule, output_file="train_schedule.csv"):
+def export_train_schedule_csv(
+	schedule,
+	output_file=None,
+):
 	"""Export the schedule in the human-readable, horizontally separated format."""
+	if output_file is None:
+		raise ValueError(
+			"An explicit output path is required for the schedule CSV"
+		)
 	output = _horizontal_train_schedule(schedule)
+	ensure_parent_directory(output_file)
 	output.to_csv(output_file, index=False)
 	return Path(output_file)
 
 
-def export_train_schedule_parquet(schedule, output_file="train_schedule.parquet"):
+def export_train_schedule_parquet(
+	schedule,
+	output_file=None,
+):
 	"""Export the schedule in a normalized format suitable for Parquet."""
+	if output_file is None:
+		raise ValueError(
+			"An explicit output path is required for the schedule Parquet"
+		)
 	columns = [
 		"train",
 		"event",
@@ -2711,6 +3784,7 @@ def export_train_schedule_parquet(schedule, output_file="train_schedule.parquet"
 		"maximum_time_window",
 	]
 	output = schedule.reindex(columns=columns).copy()
+	ensure_parent_directory(output_file)
 	output.to_parquet(output_file, index=False)
 	return Path(output_file)
 
@@ -2719,9 +3793,13 @@ def export_train_event_times_parquet(
 	events=None,
 	x=None,
 	route_graphs=None,
-	output_file="train_event_times.parquet",
+	output_file=None,
 ):
 	"""Export every solved event time for every train in long format."""
+	if output_file is None:
+		raise ValueError(
+			"An explicit output path is required for train event times"
+		)
 	events = Events if events is None else events
 	if x is None:
 		raise ValueError("Solved event-time variables are required")
@@ -2766,6 +3844,7 @@ def export_train_event_times_parquet(
 			"location_id": item.location_id,
 			"station": station_label(item.route_id, item.location_id),
 			"time": format_time(x[event_key_value].X),
+			"time_seconds": float(x[event_key_value].X),
 			"original_time": (
 				"" if item.initial_time is None
 				else format_time(item.initial_time)
@@ -2780,8 +3859,10 @@ def export_train_event_times_parquet(
 		"location_id",
 		"station",
 		"time",
+		"time_seconds",
 		"original_time",
 	])
+	ensure_parent_directory(output_file)
 	output.to_parquet(output_file, index=False)
 	return Path(output_file)
 
@@ -2790,9 +3871,13 @@ def export_minimum_headways_parquet(
 	events=None,
 	headway_edges=None,
 	headway_time_minimums=None,
-	output_file="minimum_headways.parquet",
+	output_file=None,
 ):
 	"""Export every calculated minimum headway between train event pairs."""
+	if output_file is None:
+		raise ValueError(
+			"An explicit output path is required for minimum headways"
+		)
 	events = Events if events is None else events
 	headway_edges = E_headway if headway_edges is None else headway_edges
 	headway_time_minimums = (
@@ -2811,7 +3896,10 @@ def export_minimum_headways_parquet(
 
 	rows = []
 	for departure_id, arrival_id in headway_edges:
-		minimum = headway_time_minimums[departure_id, arrival_id]
+		minimum = headway_time_minimums.get(
+			(departure_id, arrival_id),
+			-M,
+		)
 		if not np.isfinite(minimum) or minimum < 0:
 			continue
 		departure = events[departure_id]
@@ -2829,7 +3917,10 @@ def export_minimum_headways_parquet(
 			"minimum_headway_seconds": minimum,
 			"minimum_headway": format_time(minimum),
 		})
-		reverse_minimum = headway_time_minimums[arrival_id, departure_id]
+		reverse_minimum = headway_time_minimums.get(
+			(arrival_id, departure_id),
+			-M,
+		)
 		if np.isfinite(reverse_minimum) and reverse_minimum >= 0:
 			rows.append({
 				"departure_train": str(arrival.service_id_external),
@@ -2858,17 +3949,403 @@ def export_minimum_headways_parquet(
 		"minimum_headway_seconds",
 		"minimum_headway",
 	])
+	ensure_parent_directory(output_file)
 	output.to_parquet(output_file, index=False)
 	return Path(output_file)
 
 
-def main():
+def _optimization_case_study_name(route_graph_file):
+	route_graph_stem = Path(route_graph_file).stem
+	case_study_prefix = DEFAULT_ROUTE_GRAPH_FILE.stem
+	if route_graph_stem == case_study_prefix:
+		case_study_name = "standard"
+	elif route_graph_stem.startswith(f"{case_study_prefix}_"):
+		case_study_name = route_graph_stem[len(case_study_prefix) + 1:]
+	else:
+		case_study_name = route_graph_stem
+	case_study_name = re.sub(
+		r"[^A-Za-z0-9_-]+",
+		"_",
+		case_study_name,
+	).strip("_")
+	if not case_study_name:
+		raise ValueError(
+			f"Could not derive a case-study name from {route_graph_file!r}"
+		)
+	return case_study_name
+
+
+def latest_branch_and_bound_event_times_file(
+	route_graph_file,
+	event_times_directory=None,
+):
+	"""Find the newest normal-optimizer event-time export for this case."""
+	event_times_directory = (
+		INTERNAL_SCHEDULES_DIR
+		if event_times_directory is None
+		else Path(event_times_directory)
+	)
+	prefix = (
+		f"train_event_times_"
+		f"{_optimization_case_study_name(route_graph_file)}_"
+	)
+	pattern = re.compile(
+		rf"^{re.escape(prefix)}"
+		r"(?P<timestamp>\d{8}_\d{6}_\d{6})"
+		r"(?:_(?P<collision>\d+))?\.parquet$"
+	)
+	candidates = []
+	for path in event_times_directory.glob(f"{prefix}*.parquet"):
+		match = pattern.fullmatch(path.name)
+		if match is not None and path.is_file():
+			candidates.append((
+				match.group("timestamp"),
+				int(match.group("collision") or 1),
+				path,
+			))
+	if not candidates:
+		return None
+	return max(candidates, key=lambda candidate: candidate[:2])[2]
+
+
+def load_branch_and_bound_event_times(event_times_file, events):
+	"""Load a prior B&B result only when its event identities match exactly."""
+	frame = pd.read_parquet(event_times_file)
+	required_columns = {
+		"event_id",
+		"route_id",
+		"event_type",
+		"location_id",
+		"time_seconds",
+	}
+	missing_columns = required_columns - set(frame.columns)
+	if missing_columns:
+		raise ValueError(
+			"Prior event-time file is missing columns: "
+			+ ", ".join(sorted(missing_columns))
+		)
+	frame = frame.copy()
+	frame["event_id"] = pd.to_numeric(
+		frame["event_id"],
+		errors="raise",
+	).astype(int)
+	if frame["event_id"].duplicated().any():
+		raise ValueError("Prior event-time file contains duplicate event IDs")
+	rows_by_id = frame.set_index("event_id")
+	events_by_id = {int(item.event_id): item for item in events}
+	if set(rows_by_id.index) != set(events_by_id):
+		raise ValueError(
+			"Prior event-time file must contain exactly the current event IDs"
+		)
+
+	event_times = {}
+	for event_id, item in events_by_id.items():
+		row = rows_by_id.loc[event_id]
+		if (
+			str(row["route_id"]) != str(item.route_id)
+			or str(row["event_type"]) != str(item.event_type)
+			or int(row["location_id"]) != int(item.location_id)
+		):
+			raise ValueError(
+				f"Prior event-time identity does not match event {event_id}"
+			)
+		time_value = float(row["time_seconds"])
+		if not np.isfinite(time_value) or time_value < 0:
+			raise ValueError(
+				f"Invalid prior time for event {event_id}: {time_value!r}"
+			)
+		event_times[event_id] = time_value
+	return event_times
+
+
+def set_branch_and_bound_mip_start(
+	variables,
+	event_key_values,
+	event_times,
+):
+	"""Initialize B&B event times and headway-order binaries from a prior run."""
+	event_key_values = tuple(event_key_values)
+	for event_key_value in event_key_values:
+		event_id = int(event_key_value[0])
+		variables["x"][event_key_value].Start = event_times[event_id]
+	for (first_index, second_index), variable in variables["a"].items():
+		first_event_id = int(event_key_values[first_index][0])
+		second_event_id = int(event_key_values[second_index][0])
+		first_order = (
+			event_times[first_event_id],
+			first_event_id,
+		) < (
+			event_times[second_event_id],
+			second_event_id,
+		)
+		variable.Start = int(first_order)
+
+
+def optimization_output_files(route_graph_file, run_timestamp=None):
+	"""Return unique optimizer output paths labelled by case study and run time."""
+	case_study_name = _optimization_case_study_name(route_graph_file)
+	run_timestamp = (
+		datetime.now() if run_timestamp is None else run_timestamp
+	)
+	timestamp_label = run_timestamp.strftime("%Y%m%d_%H%M%S_%f")
+	base_label = f"{case_study_name}_{timestamp_label}"
+	output_directories = {
+		"schedule_csv": OUTPUT_OPTIMIZATION_DIR,
+		"schedule_parquet": INTERNAL_OPTIMIZATION_DIR,
+		"event_times": INTERNAL_SCHEDULES_DIR,
+		"minimum_headways": INTERNAL_OPTIMIZATION_DIR,
+		"run_metadata": INTERNAL_OPTIMIZATION_DIR,
+		"infeasible_model": OUTPUT_OPTIMIZATION_DIR,
+	}
+	output_names = {
+		"schedule_csv": "train_schedule",
+		"schedule_parquet": "train_schedule",
+		"event_times": "train_event_times",
+		"minimum_headways": "minimum_headways",
+		"run_metadata": "gurobi_run_metadata",
+		"infeasible_model": "Train_Optimization_infeasible",
+	}
+	output_extensions = {
+		"schedule_csv": ".csv",
+		"schedule_parquet": ".parquet",
+		"event_times": ".parquet",
+		"minimum_headways": ".parquet",
+		"run_metadata": ".json",
+		"infeasible_model": ".ilp",
+	}
+	run_index = 1
+	while True:
+		run_label = base_label
+		if run_index > 1:
+			run_label = f"{base_label}_{run_index}"
+		output_files = {
+			key: output_directories[key] / (
+				f"{output_names[key]}_{run_label}"
+				f"{output_extensions[key]}"
+			)
+			for key in output_directories
+		}
+		if not any(path.exists() for path in output_files.values()):
+			return output_files
+		run_index += 1
+
+
+GUROBI_MODEL_ATTRIBUTE_NAMES = (
+	"Status",
+	"SolCount",
+	"ObjVal",
+	"ObjBound",
+	"BestBd",
+	"BestObj",
+	"MIPGap",
+	"MIPGapAbs",
+	"Runtime",
+	"Work",
+	"NodeCount",
+	"IterCount",
+	"BarIterCount",
+	"MaxVio",
+	"BoundVio",
+	"ConstrVio",
+	"IntVio",
+	"DualVio",
+	"ComplVio",
+	"Kappa",
+	"KappaExact",
+	"IsMIP",
+	"IsQP",
+	"IsQCP",
+	"IsMultiObj",
+	"NumVars",
+	"NumConstrs",
+	"NumNZs",
+	"NumSOS",
+	"NumQConstrs",
+	"NumGenConstrs",
+	"NumBinVars",
+	"NumIntVars",
+	"NumPWLObj",
+	"ObjCon",
+	"TuneResultCount",
+)
+
+
+GUROBI_STATUS_NAMES = {
+	1: "LOADED",
+	2: "OPTIMAL",
+	3: "INFEASIBLE",
+	4: "INF_OR_UNBD",
+	5: "UNBOUNDED",
+	6: "CUTOFF",
+	7: "ITERATION_LIMIT",
+	8: "NODE_LIMIT",
+	9: "TIME_LIMIT",
+	10: "SOLUTION_LIMIT",
+	11: "INTERRUPTED",
+	12: "NUMERIC",
+	13: "SUBOPTIMAL",
+	14: "INPROGRESS",
+	15: "USER_OBJ_LIMIT",
+	16: "WORK_LIMIT",
+	17: "MEM_LIMIT",
+}
+
+
+def _json_gurobi_value(value):
+	if isinstance(value, (np.integer,)):
+		return int(value)
+	if isinstance(value, (np.floating,)):
+		value = float(value)
+	if isinstance(value, float):
+		if np.isfinite(value):
+			return value
+		return str(value)
+	if isinstance(value, (str, int, float, bool)):
+		return value
+	return str(value)
+
+
+def export_gurobi_run_metadata(
+	model,
+	output_file,
+	route_graph_file,
+	known_best_bound,
+	known_bound_source,
+):
+	"""Write comprehensive Gurobi model state and metrics to JSON."""
+	attributes = {}
+	available_attributes = []
+	for attribute_name in GUROBI_MODEL_ATTRIBUTE_NAMES:
+		try:
+			value = getattr(model, attribute_name)
+		except (AttributeError, gp.GurobiError):
+			continue
+		available_attributes.append(attribute_name)
+		attributes[attribute_name] = _json_gurobi_value(value)
+
+	status_code = int(attributes.get("Status", 0))
+	best_bound = attributes.get("ObjBound")
+	if not isinstance(best_bound, (int, float)):
+		best_bound = attributes.get("BestBd")
+	if not isinstance(best_bound, (int, float)):
+		best_bound = known_best_bound
+	best_bound_for_next_run = max(
+		known_best_bound,
+		float(best_bound),
+	)
+
+	metadata = {
+		"timestamp": datetime.now().isoformat(timespec="microseconds"),
+		"route_graph_file": str(route_graph_file),
+		"status_code": status_code,
+		"status_name": GUROBI_STATUS_NAMES.get(status_code, "UNKNOWN"),
+		"known_best_bound": float(known_best_bound),
+		"known_bound_source": known_bound_source,
+		"best_bound_for_next_run": float(best_bound_for_next_run),
+		"available_attributes": available_attributes,
+		"attributes": attributes,
+	}
+	ensure_parent_directory(output_file)
+	with Path(output_file).open("w", encoding="utf-8") as handle:
+		json.dump(metadata, handle, indent=2, sort_keys=True)
+	return Path(output_file)
+
+
+def latest_gurobi_run_metadata_file(
+	route_graph_file,
+	metadata_directory=None,
+):
+	"""Find the newest standard-B&B Gurobi metadata file for this case."""
+	metadata_directory = (
+		INTERNAL_OPTIMIZATION_DIR
+		if metadata_directory is None
+		else Path(metadata_directory)
+	)
+	prefix = (
+		"gurobi_run_metadata_"
+		f"{_optimization_case_study_name(route_graph_file)}_"
+	)
+	pattern = re.compile(
+		rf"^{re.escape(prefix)}"
+		r"(?P<timestamp>\d{8}_\d{6}_\d{6})"
+		r"(?:_(?P<collision>\d+))?\.json$"
+	)
+	candidates = []
+	for path in metadata_directory.glob(f"{prefix}*.json"):
+		match = pattern.fullmatch(path.name)
+		if match is not None and path.is_file():
+			candidates.append((
+				match.group("timestamp"),
+				int(match.group("collision") or 1),
+				path,
+			))
+	if not candidates:
+		return None
+	return max(candidates, key=lambda candidate: candidate[:2])[2]
+
+
+def load_known_best_bound(metadata_file):
+	"""Load the next-run lower-bound cutoff from run metadata."""
+	if metadata_file is None:
+		return DEFAULT_KNOWN_BEST_BOUND, "default threshold"
+	try:
+		with Path(metadata_file).open("r", encoding="utf-8") as handle:
+			metadata = json.load(handle)
+		bound = float(metadata["best_bound_for_next_run"])
+		if not np.isfinite(bound):
+			raise ValueError("Stored best bound is not finite")
+		return max(DEFAULT_KNOWN_BEST_BOUND, bound), str(metadata_file)
+	except (KeyError, OSError, TypeError, ValueError) as error:
+		print(f"Skipping Gurobi bound metadata {metadata_file}: {error}")
+		return DEFAULT_KNOWN_BEST_BOUND, "default threshold"
+
+
+def main(
+	route_graph_file=DEFAULT_ROUTE_GRAPH_FILE,
+	filter_schedules_to_route_graphs=False,
+	running_time_file=None,
+	braking_time_file=None,
+):
 	"""Load the case study data, populate derived arrays, and build the model."""
-	data = load_and_populate_route_events()
+	output_files = optimization_output_files(route_graph_file)
+	default_running_time_file, default_braking_time_file = (
+		running_time_files_for_route_graph(route_graph_file)
+	)
+	data = load_and_populate_route_events(
+		route_graph_file=route_graph_file,
+		filter_schedules_to_route_graphs=filter_schedules_to_route_graphs,
+		running_time_file=(
+			default_running_time_file
+			if running_time_file is None
+			else running_time_file
+		),
+		braking_time_file=(
+			default_braking_time_file
+			if braking_time_file is None
+			else braking_time_file
+		),
+	)
+	active_event_ids = tuple(item.event_id for item in Events)
+	active_initial_event_ids = tuple(
+		event_id
+		for event_id in active_event_ids
+		if Events[event_id].is_initial
+	)
+	active_additional_event_ids = tuple(
+		event_id
+		for event_id in active_event_ids
+		if not Events[event_id].is_initial
+	)
+	active_travel_edges = tuple(E_travel)
+	active_dwell_edges = tuple(E_dwell)
+	active_headway_edges = tuple(E_headway)
+	active_duration_train_services = tuple(T)
+	active_additional_train_services = tuple(T_additional)
 	headway_file = export_minimum_headways_parquet(
 		events=Events,
 		headway_edges=E_headway,
 		headway_time_minimums=headway_time_min,
+		output_file=output_files["minimum_headways"],
 	)
 	data["minimum_headways_file"] = headway_file
 	print(f"Minimum headways written to {headway_file}")
@@ -2878,13 +4355,6 @@ def main():
 			"end station: "
 			+ ", ".join(data["missing_terminal_platform_nodes"])
 		)
-	populate_priority_matrix()
-	populate_event_locations()
-	populate_event_services()
-	populate_q()
-	populate_l()
-
-	event_count = len(I)
 	running_time_maximums = running_time_max
 	dwell_time_minimums = dwell_time_min
 	dwell_time_maximums = dwell_time_max
@@ -2899,9 +4369,9 @@ def main():
 		dwell_min = dwell_time_minimums
 		dwell_max = dwell_time_maximums
 	else:
-		trip_max = np.full((event_count, event_count, 0), M)
-		dwell_min = np.full((event_count, event_count, 0), -M)
-		dwell_max = np.full((event_count, event_count, 0), M)
+		trip_max = {}
+		dwell_min = {}
+		dwell_max = {}
 
 	model, variables = build_sequence_optimization_model(
 		trip_max=trip_max,
@@ -2910,42 +4380,118 @@ def main():
 		time_window_min=time_window_minimums,
 		time_window_max=time_window_maximums,
 		train_services=T,
-		additional_train_services=T_additional,
-		initial_event_ids=V_initial,
-		additional_event_ids=V_additional,
-		event_key_values=event_keys,
+		additional_train_services=active_additional_train_services,
+		initial_event_ids=active_initial_event_ids,
+		additional_event_ids=active_additional_event_ids,
+		event_key_values=tuple(
+			event_key(event_id) for event_id in active_event_ids
+		),
 		initial_schedule_times=initial_schedule_times,
 		running_time_minimums=running_time_minimums,
 		stop_matrix=stop_matrix,
-		travel_edges=E_travel,
+		travel_edges=active_travel_edges,
 		travel_edge_services=[
 			Events[first_id].service_id_internal
-			for first_id, _ in E_travel
+			for first_id, _ in active_travel_edges
 		],
-		dwell_edges=E_dwell,
-		headway_edges=E_headway,
+		dwell_edges=active_dwell_edges,
+		headway_edges=active_headway_edges,
 		headway_time_minimums=headway_time_min,
+		connection_constraints=data["connection_constraints"],
 		objective_initial_deviation=c_1,
 		objective_additional_duration=c_2,
 		max_deviation=MAX_DEVIATION,
 		big_m=M,
 		event_key_fn=event_key,
+		duration_train_services=active_duration_train_services,
+		objective_additional_event_count=len(
+			active_additional_event_ids
+		),
+		route_graphs=data["route_graphs"],
+	)
+	tightened_event_bound_count = sum(
+		lower_bound > 0.0 or np.isfinite(upper_bound)
+		for lower_bound, upper_bound
+		in variables["event_time_bounds"].values()
+	)
+	print(
+		"Pre-solver calculated event-time bounds for "
+		f"{len(variables['event_time_bounds'])} x variables; "
+		f"{tightened_event_bound_count} have finite/tightened intervals"
 	)
 
+	prior_metadata_file = latest_gurobi_run_metadata_file(route_graph_file)
+	known_best_bound, known_bound_source = load_known_best_bound(prior_metadata_file)
+	try:
+		model.Params.MIPStart = 1
+		print(
+			f"Gurobi MIP warm start enabled; prior best-bound reference "
+			f"is {known_best_bound:.3f} ({known_bound_source})"
+		)
+	except (AttributeError, gp.GurobiError) as error:
+		print(f"Could not enable Gurobi MIP warm start: {error}")
+
+	previous_event_times_file = latest_branch_and_bound_event_times_file(
+		route_graph_file,
+	)
+	if previous_event_times_file is not None:
+		try:
+			previous_event_times = load_branch_and_bound_event_times(
+				previous_event_times_file,
+				Events,
+			)
+			set_branch_and_bound_mip_start(
+				variables,
+				tuple(event_key(event_id) for event_id in active_event_ids),
+				previous_event_times,
+			)
+			try:
+				model.update()
+			except (AttributeError, gp.GurobiError):
+				pass
+			num_start_values = (
+				len(variables["x"]) + len(variables["a"])
+			)
+			print(
+				f"Loaded B&B warm start from {previous_event_times_file} "
+				f"({num_start_values} variable start values)"
+			)
+		except (KeyError, OSError, TypeError, ValueError) as error:
+			print(
+				"Skipping prior B&B warm start from "
+				f"{previous_event_times_file}: {error}"
+			)
+	else:
+		print(
+			"No prior B&B event-time output found for case "
+			f"{_optimization_case_study_name(route_graph_file)!r}; "
+			"solving without a warm start"
+		)
+
 	model.optimize()
+	gurobi_metadata_file = export_gurobi_run_metadata(
+		model,
+		output_file=output_files["run_metadata"],
+		route_graph_file=route_graph_file,
+		known_best_bound=known_best_bound,
+		known_bound_source=known_bound_source,
+	)
+	data["gurobi_run_metadata_file"] = gurobi_metadata_file
+	print(f"Gurobi run metadata written to {gurobi_metadata_file}")
 	if model.Status == GRB.INFEASIBLE:
 		model.computeIIS()
-		iis_file = "Train_Optimization_infeasible.ilp"
-		model.write(iis_file)
+		iis_file = ensure_parent_directory(
+			output_files["infeasible_model"]
+		)
+		model.write(str(iis_file))
 		print(f"Model is infeasible; IIS written to {iis_file}")
 	elif model.SolCount > 0:
-		validate_solution_event_order(
+		warn_if_solution_event_order_invalid(
 			model=model,
 			x=variables["x"],
 			events=Events,
 			route_graphs=data["route_graphs"],
 		)
-		print("Solution event-order check passed")
 		train_schedule = build_train_schedule_output(
 			model=model,
 			x=variables["x"],
@@ -2953,27 +4499,40 @@ def main():
 			route_graphs=data["route_graphs"],
 		)
 		data["train_schedule"] = train_schedule
-		schedule_csv_file = export_train_schedule_csv(train_schedule)
-		schedule_parquet_file = export_train_schedule_parquet(train_schedule)
+		schedule_csv_file = export_train_schedule_csv(
+			train_schedule,
+			output_file=output_files["schedule_csv"],
+		)
+		schedule_parquet_file = export_train_schedule_parquet(
+			train_schedule,
+			output_file=output_files["schedule_parquet"],
+		)
+		event_times_file = export_train_event_times_parquet(
+			events=[Events[event_id] for event_id in active_event_ids],
+			x=variables["x"],
+			route_graphs=data["route_graphs"],
+			output_file=output_files["event_times"],
+		)
 		data["train_schedule_csv_file"] = schedule_csv_file
 		data["train_schedule_file"] = schedule_parquet_file
 		print(f"Train schedule CSV written to {schedule_csv_file}")
 		print(f"Train schedule Parquet written to {schedule_parquet_file}")
-		event_times_file = export_train_event_times_parquet(
-			events=Events,
-			x=variables["x"],
-			route_graphs=data["route_graphs"],
-		)
 		data["train_event_times_file"] = event_times_file
 		print(f"All train event times written to {event_times_file}")
 	return data, model, variables
 
 # Size-independent constants and bootstrap collections.
 M = 1e6  # Big-M value used for inactive constraints.
-DWELL_TIME_MAX_FACTOR = 3  # Ratio between maximum and minimum dwell time.
+DEFAULT_KNOWN_BEST_BOUND = 1360000.0
+MAXIMUM_DWELL_TIME_SECONDS = 10 * 60
+MINIMUM_DWELL_TIME_BY_ROUTE_TYPE = {
+	"sprinter": 20,
+	"intercity": 60,
+	"maglev": 180,
+}
 MAX_DEVIATION = 10 * 60  # Maximum deviation from the initial schedule (s).
-RUNNING_TIME_MAX_FACTOR = 1.5  # Ratio between maximum and minimum running time.
-HEADWAY_TIME_SAFETY_FACTOR = 1.5  # Safety factor applied to running times.
+RUNNING_TIME_MAX_FACTOR = 3  # Ratio between maximum and minimum running time.
+HEADWAY_TIME_SAFETY_FACTOR = 1.5  # Safety factor applied to headway times.
 RUNNING_TIME_SUPPLEMENT={
 	"sprinter": 1.07,
 	"intercity": 1.07,
@@ -3003,11 +4562,11 @@ rho = np.empty((0, 0))  # 1 when service t stops at the location of event i.
 # Integer/float data, alphabetically ordered.
 c_1 = 1  # Objective weight for deviation from the initial schedule.
 c_2 = 1  # Objective weight for additional train duration.
-dwell_time_max = np.empty((0, 0, 0))  # Maximum dwell duration between events (s).
-dwell_time_min = np.empty((0, 0, 0))  # Minimum dwell duration between events (s).
+dwell_time_max = {}  # Sparse maximum dwell bounds keyed by event pair and service.
+dwell_time_min = {}  # Sparse minimum dwell bounds keyed by event pair and service.
 pi = np.empty(0)  # Scheduled time of each initial event (s from midnight).
-running_time_max = np.empty((0, 0, 0))  # Maximum running duration between events (s).
-running_time_min = np.empty((0, 0, 0))  # Minimum running duration between events (s).
+running_time_max = {}  # Sparse maximum running bounds keyed by event pair and service.
+running_time_min = {}  # Sparse minimum running bounds keyed by event pair and service.
 tw_max = np.empty(0)  # Latest permitted time for additional events (s).
 tw_min = np.empty(0)  # Earliest permitted time for additional events (s).
 
@@ -3016,17 +4575,9 @@ E_dwell = []  # Event pairs connected by dwell constraints.
 E_travel = []  # Event pairs connected by running-time constraints.
 event_keys: tuple[EventKey, ...] = ()  # Semantic keys for all events.
 
-# Intermediate-only data used to create optimization inputs.
-# Binary-valued data, alphabetically ordered.
-l = np.empty((0, 0))  # 1 when two events use the same train service.
-p = np.empty((0, 0))  # 1 when the first service has priority over the second.
-q = np.empty((0, 0))  # 1 when two events occur at the same location.
-
 # Integer/float data, alphabetically ordered.
 I = ()  # Dense integer indices for all events.
-headway_time_min = np.empty((0, 0))  # Minimum headway between event pairs (s).
-s = np.empty(0)  # Location ID of each event.
-t = np.empty(0)  # Internal train-service ID of each event.
+headway_time_min = {}  # Sparse minimum headway bounds keyed by event pair.
 
 # String-keyed/data collections, alphabetically ordered.
 braking_times = {}  # Braking times indexed by node ID and route ID (s).
@@ -3049,6 +4600,277 @@ V_split = []  # Split events.
 event_key_to_index: dict[EventKey, int] = {}  # Semantic key to dense index.
 index_to_event_key: dict[int, EventKey] = {}  # Dense index to semantic key.
 
+def _propagate_event_time_bounds(lower_bounds, upper_bounds, difference_bounds):
+	"""Tighten event-time intervals from bounded event-time differences."""
+	lower_bounds = dict(lower_bounds)
+	upper_bounds = dict(upper_bounds)
+	difference_bounds = list(difference_bounds)
+	incident_edges = {}
+	for index, (first_id, second_id, _, _) in enumerate(difference_bounds):
+		incident_edges.setdefault(first_id, []).append(index)
+		incident_edges.setdefault(second_id, []).append(index)
+		lower_bounds.setdefault(first_id, 0.0)
+		lower_bounds.setdefault(second_id, 0.0)
+		upper_bounds.setdefault(first_id, np.inf)
+		upper_bounds.setdefault(second_id, np.inf)
+	if any(lower_bounds[key] > upper_bounds[key] for key in lower_bounds):
+		return None
+
+	pending = deque(range(len(difference_bounds)))
+	pending_set = set(pending)
+	while pending:
+		index = pending.popleft()
+		pending_set.remove(index)
+		first_id, second_id, minimum_delta, maximum_delta = difference_bounds[index]
+		updates = []
+		if np.isfinite(minimum_delta):
+			updates.extend((
+				(second_id, "lower", lower_bounds[first_id] + minimum_delta),
+				(first_id, "upper", upper_bounds[second_id] - minimum_delta),
+			))
+		if np.isfinite(maximum_delta):
+			updates.extend((
+				(second_id, "upper", upper_bounds[first_id] + maximum_delta),
+				(first_id, "lower", lower_bounds[second_id] - maximum_delta),
+			))
+
+		changed = set()
+		for event_id, bound_type, candidate in updates:
+			if not np.isfinite(candidate):
+				continue
+			if bound_type == "lower":
+				if candidate <= lower_bounds[event_id] + 1e-9:
+					continue
+				lower_bounds[event_id] = candidate
+			else:
+				if candidate >= upper_bounds[event_id] - 1e-9:
+					continue
+				upper_bounds[event_id] = candidate
+			if lower_bounds[event_id] > upper_bounds[event_id]:
+				return None
+			changed.add(event_id)
+		for event_id in changed:
+			for adjacent in incident_edges[event_id]:
+				if adjacent not in pending_set:
+					pending.append(adjacent)
+					pending_set.add(adjacent)
+	return lower_bounds, upper_bounds
+
+
+def _classify_headway_edges(
+	headway_edges,
+	lower_bounds,
+	upper_bounds,
+	headway_time_minimums,
+	big_m,
+):
+	"""Drop redundant headways and identify pairs with a forced order."""
+	remaining = []
+	fixed_order = []
+	for first_id, second_id in headway_edges:
+		forward_headway = headway_time_minimums.get(
+			(first_id, second_id),
+			-big_m,
+		)
+		reverse_headway = headway_time_minimums.get(
+			(second_id, first_id),
+			-big_m,
+		)
+		if upper_bounds[first_id] <= lower_bounds[second_id]:
+			if upper_bounds[first_id] + forward_headway <= lower_bounds[second_id]:
+				continue
+			fixed_order.append(
+				(first_id, second_id, forward_headway)
+			)
+		elif upper_bounds[second_id] <= lower_bounds[first_id]:
+			if upper_bounds[second_id] + reverse_headway <= lower_bounds[first_id]:
+				continue
+			fixed_order.append(
+				(second_id, first_id, reverse_headway)
+			)
+		else:
+			remaining.append((first_id, second_id))
+	return remaining, fixed_order
+
+
+def _preprocess_headway_edges(
+	headway_edges,
+	headway_time_minimums,
+	initial_event_ids,
+	additional_event_ids,
+	initial_schedule_times,
+	time_window_min,
+	time_window_max,
+	max_deviation,
+	travel_edges,
+	travel_edge_services,
+	running_time_minimums,
+	trip_max,
+	dwell_edges,
+	trains,
+	stop_matrix,
+	dwell_min,
+	dwell_max,
+	connection_constraints,
+	big_m,
+	return_event_bounds=False,
+):
+	"""Propagate route time bounds, then simplify headway disjunctions."""
+	event_ids = tuple(dict.fromkeys(
+		tuple(initial_event_ids) + tuple(additional_event_ids)
+	))
+	lower_bounds = {event_id: 0.0 for event_id in event_ids}
+	upper_bounds = {event_id: np.inf for event_id in event_ids}
+	headway_edges = list(headway_edges)
+
+	def result(remaining, fixed, big_m_values, bounds=None):
+		if return_event_bounds:
+			if bounds is None:
+				# Keep the original variable bounds when propagation cannot
+				# safely establish tighter intervals.
+				bounds = (
+					{event_id: 0.0 for event_id in event_ids},
+					{event_id: np.inf for event_id in event_ids},
+				)
+			return remaining, fixed, big_m_values, bounds[0], bounds[1]
+		return remaining, fixed, big_m_values
+
+	for event_id in initial_event_ids:
+		scheduled_time = float(initial_schedule_times[event_id])
+		if not np.isfinite(scheduled_time):
+			return result(headway_edges, [], {})
+		lower_bounds[event_id] = max(
+			0.0,
+			scheduled_time - max_deviation,
+		)
+		upper_bounds[event_id] = scheduled_time + max_deviation
+	for event_id in additional_event_ids:
+		minimum_time = float(time_window_min[event_id])
+		maximum_time = float(time_window_max[event_id])
+		if np.isnan(minimum_time) or np.isnan(maximum_time):
+			return result(headway_edges, [], {})
+		lower_bounds[event_id] = max(0.0, minimum_time)
+		upper_bounds[event_id] = maximum_time
+
+	difference_bounds = []
+	for (first_id, second_id), service_id in zip(
+		travel_edges,
+		travel_edge_services,
+	):
+		minimum_delta = float(
+			running_time_minimums.get(
+				(first_id, second_id, service_id),
+				-big_m,
+			)
+		)
+		maximum_delta = float(
+			trip_max.get(
+				(first_id, second_id, service_id),
+				big_m,
+			)
+		)
+		if (
+			np.isnan(minimum_delta)
+			or np.isnan(maximum_delta)
+			or minimum_delta > maximum_delta
+		):
+			return result(headway_edges, [], {})
+		difference_bounds.append((
+			first_id,
+			second_id,
+			minimum_delta,
+			maximum_delta,
+		))
+
+	for first_id, second_id in dwell_edges:
+		minimum_deltas = []
+		maximum_deltas = []
+		for train_id in trains:
+			stop_indicator = stop_matrix[first_id, train_id]
+			if stop_indicator <= 0:
+				continue
+			minimum_deltas.append(
+				stop_indicator
+				* dwell_min.get(
+					(first_id, second_id, train_id),
+					-big_m,
+				)
+			)
+			maximum_deltas.append(
+				stop_indicator
+				* dwell_max.get(
+					(first_id, second_id, train_id),
+					big_m,
+				)
+			)
+		if not minimum_deltas:
+			continue
+		minimum_delta = float(max(minimum_deltas))
+		maximum_delta = float(min(maximum_deltas))
+		if (
+			np.isnan(minimum_delta)
+			or np.isnan(maximum_delta)
+			or minimum_delta > maximum_delta
+		):
+			return result(headway_edges, [], {})
+		difference_bounds.append((
+			first_id,
+			second_id,
+			minimum_delta,
+			maximum_delta,
+		))
+
+	for arrival_id, departure_id, minimum_transfer_seconds in connection_constraints:
+		if arrival_id not in lower_bounds or departure_id not in lower_bounds:
+			continue
+		minimum_delta = float(minimum_transfer_seconds)
+		if not np.isfinite(minimum_delta):
+			return result(headway_edges, [], {})
+		difference_bounds.append((
+			arrival_id,
+			departure_id,
+			minimum_delta,
+			np.inf,
+		))
+
+	for first_id, second_id in headway_edges:
+		lower_bounds.setdefault(first_id, 0.0)
+		lower_bounds.setdefault(second_id, 0.0)
+		upper_bounds.setdefault(first_id, np.inf)
+		upper_bounds.setdefault(second_id, np.inf)
+	propagated = _propagate_event_time_bounds(
+		lower_bounds,
+		upper_bounds,
+		difference_bounds,
+	)
+	if propagated is None:
+		return result(headway_edges, [], {})
+	lower_bounds, upper_bounds = propagated
+	remaining_headway_edges, fixed_order_headway_edges = _classify_headway_edges(
+		headway_edges,
+		lower_bounds,
+		upper_bounds,
+		headway_time_minimums,
+		big_m,
+	)
+	def finite_big_m(value):
+		return max(0.0, float(value)) if np.isfinite(value) else float(big_m)
+
+	headway_big_m_values = {
+		(first_id, second_id): (
+			finite_big_m(upper_bounds[first_id] - lower_bounds[second_id]),
+			finite_big_m(upper_bounds[second_id] - lower_bounds[first_id]),
+		)
+		for first_id, second_id in remaining_headway_edges
+	}
+	return result(
+		remaining_headway_edges,
+		fixed_order_headway_edges,
+		headway_big_m_values,
+		bounds=(lower_bounds, upper_bounds),
+	)
+
+
 def build_sequence_optimization_model(
 	trip_max,
 	dwell_min,
@@ -3061,19 +4883,23 @@ def build_sequence_optimization_model(
 	additional_event_ids,
 	event_key_values,
 	initial_schedule_times: np.ndarray,
-	running_time_minimums: np.ndarray,
+	running_time_minimums: dict[tuple[int, int, int], float],
 	stop_matrix: np.ndarray,
 	travel_edges,
 	travel_edge_services,
 	dwell_edges,
 	headway_edges,
-	headway_time_minimums: np.ndarray,
+	headway_time_minimums: dict[tuple[int, int], float],
 	objective_initial_deviation,
 	objective_additional_duration,
 	max_deviation,
 	big_m,
 	event_key_fn,
+	route_graphs=None,
 	trains=None,
+	duration_train_services=None,
+	objective_additional_event_count=None,
+	connection_constraints=(),
 ):
 	"""Build the Gurobi model with event times represented by ``x[i]``.
 
@@ -3088,20 +4914,135 @@ def build_sequence_optimization_model(
 			train["internal_id"] if isinstance(train, dict) else train
 			for train in trains
 		)
+	if route_graphs is None:
+		route_graphs = {}
+	if duration_train_services is None:
+		duration_train_services = train_services
+	initial_event_ids = tuple(initial_event_ids)
+	additional_event_ids = tuple(additional_event_ids)
+	travel_edges = list(travel_edges)
+	travel_edge_services = list(travel_edge_services)
+	dwell_edges = list(dwell_edges)
+	headway_edges = list(headway_edges)
+	connection_constraints = tuple(connection_constraints)
+	(
+		headway_edges,
+		fixed_order_headway_edges,
+		headway_big_m_values,
+		event_time_lower_bounds,
+		event_time_upper_bounds,
+	) = (
+		_preprocess_headway_edges(
+		headway_edges,
+		headway_time_minimums,
+		initial_event_ids,
+		additional_event_ids,
+		initial_schedule_times,
+		time_window_min,
+		time_window_max,
+		max_deviation,
+		travel_edges,
+		travel_edge_services,
+		running_time_minimums,
+		trip_max,
+		dwell_edges,
+		trains,
+		stop_matrix,
+		dwell_min,
+		dwell_max,
+		connection_constraints,
+		big_m,
+		return_event_bounds=True,
+		)
+	)
+	event_ids_by_key = {
+		event_key_fn(event_id): event_id
+		for event_id in set(initial_event_ids) | set(additional_event_ids)
+	}
+	x_lower_bounds = {
+		key: event_time_lower_bounds.get(event_ids_by_key.get(key), 0.0)
+		for key in event_key_values
+	}
+	x_upper_bounds = {
+		key: event_time_upper_bounds.get(
+			event_ids_by_key.get(key),
+			np.inf,
+		)
+		for key in event_key_values
+	}
+	event_time_bounds = {
+		event_id: (
+			event_time_lower_bounds.get(event_id, 0.0),
+			event_time_upper_bounds.get(event_id, np.inf),
+		)
+		for event_id in event_ids_by_key.values()
+	}
 	model = gp.Model("Thesis Model")
+	model.params.Threads = 8
+	model.params.NodefileStart = 0.5
 
-	#time of event i
-	x = model.addVars(event_key_values, vtype=GRB.CONTINUOUS, name="x", lb=0,)
+	# Tight propagated intervals are variable bounds, not only separate rows.
+	x = model.addVars(
+		event_key_values,
+		vtype=GRB.CONTINUOUS,
+		name="x",
+		lb=x_lower_bounds,
+		ub=x_upper_bounds,
+	)
 
 	#travel time of train t
-	delta_t = model.addVars(range(len(train_services)), vtype=GRB.CONTINUOUS, name="dt", lb=0)
+	duration_service_ids = tuple(
+		service["internal_id"]
+		for service in duration_train_services
+	)
+	duration_services_by_id = {
+		service["internal_id"]: service
+		for service in duration_train_services
+	}
+	# Bound duration from endpoint intervals before creating Gurobi variables.
+	delta_time_lower_bounds = {}
+	delta_time_upper_bounds = {}
+	for service_id in duration_service_ids:
+		service = duration_services_by_id[service_id]
+		departure_event_id = service["departure_event"]
+		arrival_event_id = service["arrival_event"]
+		departure_lower, departure_upper = event_time_bounds.get(
+			departure_event_id,
+			(0.0, np.inf),
+		)
+		arrival_lower, arrival_upper = event_time_bounds.get(
+			arrival_event_id,
+			(0.0, np.inf),
+		)
+		delta_time_lower_bounds[service_id] = max(
+			0.0,
+			arrival_lower - departure_upper,
+		)
+		delta_time_upper_bounds[service_id] = max(
+			0.0,
+			arrival_upper - departure_lower,
+		)
+	delta_t = model.addVars(
+		duration_service_ids,
+		vtype=GRB.CONTINUOUS,
+		name="dt",
+		lb=delta_time_lower_bounds,
+		ub=delta_time_upper_bounds,
+	)
 	event_key_to_dense_index = {
 		key: index for index, key in enumerate(event_key_values)
 	}
-	event_indices = range(len(event_key_values))
 
-	#=1 if i is before j, 0 otherwise
-	a = model.addVars(event_indices, event_indices, vtype=GRB.BINARY, name="a")
+	headway_ordering_keys = _headway_ordering_variable_keys(
+		headway_edges,
+		event_key_to_dense_index,
+		event_key_fn,
+	)
+	a = model.addVars(
+		headway_ordering_keys,
+		vtype=GRB.BINARY,
+		name="a",
+	)
 
 	def ordering_variable(first_key, second_key):
 		return a[
@@ -3110,26 +5051,47 @@ def build_sequence_optimization_model(
 		]
 
 	#difference between the scheduled and actual time of event i
-	ad = model.addVars([event_key_fn(index) for index in initial_event_ids],vtype=GRB.CONTINUOUS,name="ad",lb=0)
+	deviation_lower_bounds = {}
+	deviation_upper_bounds = {}
+	# Bound absolute deviation from the schedule's distance to each interval.
+	for event_id in initial_event_ids:
+		scheduled_time = float(initial_schedule_times[event_id])
+		lower_bound = event_time_lower_bounds.get(event_id, 0.0)
+		upper_bound = event_time_upper_bounds.get(event_id, np.inf)
+		variable_key = event_key_fn(event_id)
+		deviation_lower_bounds[variable_key] = max(
+			0.0,
+			lower_bound - scheduled_time,
+			scheduled_time - upper_bound,
+		)
+		deviation_upper_bounds[variable_key] = max(
+			abs(lower_bound - scheduled_time),
+			abs(upper_bound - scheduled_time),
+		)
+	ad = model.addVars(
+		[event_key_fn(event_id) for event_id in initial_event_ids],
+		vtype=GRB.CONTINUOUS,
+		name="ad",
+		lb=deviation_lower_bounds,
+		ub=deviation_upper_bounds,
+	)
 
+	if objective_additional_event_count is None:
+		objective_additional_event_count = N_additional
 	model.setObjective(
 		gp.quicksum(objective_initial_deviation * ad[event_key_fn(i)] for i in initial_event_ids)
 		+ objective_additional_duration * gp.quicksum(
 			delta_t[service["internal_id"]]
 			for service in additional_train_services
-		)/N_additional
+		)/max(1, len(additional_train_services)), GRB.MINIMIZE
 	)
 
-	services_by_id = {
-		service["internal_id"]: service
-		for service in train_services
-	}
 	model.addConstrs(
 		(
 			delta_t[service_id]
-			== x[event_key_fn(services_by_id[service_id]["arrival_event"])]
-			- x[event_key_fn(services_by_id[service_id]["departure_event"])]
-			for service_id in range(len(train_services))
+			== x[event_key_fn(duration_services_by_id[service_id]["arrival_event"])]
+			- x[event_key_fn(duration_services_by_id[service_id]["departure_event"])]
+			for service_id in duration_service_ids
 		),
 		name="service_duration",
 	)
@@ -3158,10 +5120,13 @@ def build_sequence_optimization_model(
 		for i in initial_event_ids
 	)
 
-	model.addConstrs(
+	model.addConstrs( #trains must take more than their travel time minimum to get from a to b
 		(
 			x[event_key_fn(j)] - x[event_key_fn(i)]
-			>= running_time_minimums[i, j, service_id]
+			>= running_time_minimums.get(
+				(i, j, service_id),
+				-big_m,
+			)
 			for (i, j), service_id in zip(
 				travel_edges,
 				travel_edge_services,
@@ -3169,10 +5134,31 @@ def build_sequence_optimization_model(
 		),
 		name="travel_time_min",
 	)
-	model.addConstrs(
+	for connection_index, (
+		arrival_event_id,
+		departure_event_id,
+		minimum_transfer_seconds,
+	) in enumerate(connection_constraints):
+		arrival_event_key = event_key_fn(arrival_event_id)
+		departure_event_key = event_key_fn(departure_event_id)
+		if (
+			arrival_event_key not in event_key_to_dense_index
+			or departure_event_key not in event_key_to_dense_index
+		):
+			raise ValueError(
+				"Connection constraint references an event excluded from "
+				"the optimization model"
+			)
+		model.addConstr( #Trains which have a connection must maintain their connection
+			x[event_key_fn(departure_event_id)]
+			- x[event_key_fn(arrival_event_id)]
+			>= minimum_transfer_seconds,
+			name=f"connection_preservation[{connection_index}]",
+		)
+	model.addConstrs( #trains must take less than their max travel time to get from a to b
 		(
 			x[event_key_fn(j)] - x[event_key_fn(i)]
-			<= trip_max[i, j, service_id]
+			<= trip_max.get((i, j, service_id), big_m)
 			for (i, j), service_id in zip(
 				travel_edges,
 				travel_edge_services,
@@ -3183,7 +5169,8 @@ def build_sequence_optimization_model(
 	model.addConstrs(
 		(
 			x[event_key_fn(j)] - x[event_key_fn(i)]
-			>= stop_matrix[i, t] * dwell_min[i, j, t]
+			>= stop_matrix[i, t]
+			* dwell_min.get((i, j, t), -big_m)
 			for i, j in dwell_edges
 			for t in trains
 			if stop_matrix[i, t] > 0
@@ -3193,7 +5180,8 @@ def build_sequence_optimization_model(
 	model.addConstrs(
 		(
 			x[event_key_fn(j)] - x[event_key_fn(i)]
-			<= stop_matrix[i, t] * dwell_max[i, j, t]
+			<= stop_matrix[i, t]
+			* dwell_max.get((i, j, t), big_m)
 			for i, j in dwell_edges
 			for t in trains
 			if stop_matrix[i, t] > 0
@@ -3203,9 +5191,9 @@ def build_sequence_optimization_model(
 	model.addConstrs(
 		(
 			x[event_key_fn(j)] - x[event_key_fn(i)]
-			>= headway_time_minimums[i, j]
+			>= headway_time_minimums.get((i, j), -big_m)
 			* ordering_variable(event_key_fn(i), event_key_fn(j))
-			- big_m * (
+			- headway_big_m_values.get((i, j), (big_m, big_m))[0] * (
 				1 - ordering_variable(event_key_fn(i), event_key_fn(j))
 			)
 			for i, j in headway_edges
@@ -3216,13 +5204,22 @@ def build_sequence_optimization_model(
 	model.addConstrs(
 		(
 			x[event_key_fn(i)] - x[event_key_fn(j)]
-			>= headway_time_minimums[j, i]
+			>= headway_time_minimums.get((j, i), -big_m)
 			* (1 - ordering_variable(event_key_fn(i), event_key_fn(j)))
-			- big_m * ordering_variable(event_key_fn(i), event_key_fn(j))
+			- headway_big_m_values.get((i, j), (big_m, big_m))[1]
+			* ordering_variable(event_key_fn(i), event_key_fn(j))
 			for i, j in headway_edges
 		),
 		name="headway_constraint_2",
 	)
+	for edge_index, (earlier_id, later_id, minimum_headway) in enumerate(
+		fixed_order_headway_edges
+	):
+		model.addConstr(
+			x[event_key_fn(later_id)] - x[event_key_fn(earlier_id)]
+			>= minimum_headway,
+			name=f"headway_fixed_order[{edge_index}]",
+		)
 
 	model.addConstrs(#part 1 of linearizing absolute value for deviation from initial schedule
 		(
@@ -3238,12 +5235,552 @@ def build_sequence_optimization_model(
 		)
 	)
 
+	add_headway_transitivity_constraints(
+		model,
+		a,
+		headway_edges,
+		Events,
+		tuple(event_key_values),
+		event_key_fn,
+	)
+
+
+
+	headway_pairs_by_visit = defaultdict(list)
+	route_ids_by_service = {}
+	for first_id, second_id in headway_edges:
+		if first_id >= len(Events) or second_id >= len(Events):
+			continue
+		first = Events[first_id]
+		second = Events[second_id]
+		first_service = first.service_id_internal
+		second_service = second.service_id_internal
+		if (
+			first_service == second_service
+			or first.location_id != second.location_id
+			or first.visit_index is None
+			or second.visit_index is None
+		):
+			continue
+
+		low_service, high_service = sorted((first_service, second_service))
+		if first_service == low_service:
+			low_visit, high_visit = first.visit_index, second.visit_index
+			orientation = 1
+		else:
+			low_visit, high_visit = second.visit_index, first.visit_index
+			orientation = -1
+		key = (
+			low_service,
+			high_service,
+			low_visit,
+			high_visit,
+			first.location_id,
+		)
+		headway_pairs_by_visit[key].append(
+			(first_id, second_id, orientation)
+		)
+		route_ids_by_service.setdefault(first_service, first.route_id)
+		route_ids_by_service.setdefault(second_service, second.route_id)
+
+	segments_by_service_visit = {}
+	for service_id, route_id in route_ids_by_service.items():
+		graph = route_graphs[str(route_id).strip()]
+		route_node_ids = tuple(graph.graph.get("route_node_ids", ()))
+		assigned_edges = tuple(graph.graph.get("assigned_edges", ()))
+		if len(assigned_edges) != max(0, len(route_node_ids) - 1):
+			raise ValueError(
+				f"Route graph {route_id!r} must have one assigned edge per "
+				"consecutive node pair"
+			)
+		segments_by_service_visit[service_id] = tuple(
+			(
+				route_node_ids[visit_index],
+				route_node_ids[visit_index + 1],
+				str(assigned_edges[visit_index]),
+			)
+			for visit_index in range(len(assigned_edges))
+		)
+
+	linked_order_pairs = set()
+	for first_id, second_id in headway_edges:
+		if first_id >= len(Events) or second_id >= len(Events):
+			continue
+		first = Events[first_id]
+		second = Events[second_id]
+		first_service = first.service_id_internal
+		second_service = second.service_id_internal
+		if (
+			first_service == second_service
+			or first.location_id != second.location_id
+			or first.visit_index is None
+			or second.visit_index is None
+		):
+			continue
+
+		low_service, high_service = sorted((first_service, second_service))
+		if first_service == low_service:
+			low_visit, high_visit = first.visit_index, second.visit_index
+			origin_orientation = 1
+		else:
+			low_visit, high_visit = second.visit_index, first.visit_index
+			origin_orientation = -1
+
+		low_segments = segments_by_service_visit.get(low_service, ())
+		high_segments = segments_by_service_visit.get(high_service, ())
+		if (
+			low_visit >= len(low_segments)
+			or high_visit >= len(high_segments)
+		):
+			continue
+		low_segment = low_segments[low_visit]
+		high_segment = high_segments[high_visit]
+		if (
+			low_segment != high_segment
+			or low_segment[0] != first.location_id
+			or low_segment[0] == low_segment[1]
+		):
+			continue
+
+		destination_key = (
+			low_service,
+			high_service,
+			low_visit + 1,
+			high_visit + 1,
+			low_segment[1],
+		)
+		for destination_first_id, destination_second_id, destination_orientation in (
+			headway_pairs_by_visit.get(destination_key, ())
+		):
+			link_key = tuple(sorted((
+				(first_id, second_id),
+				(destination_first_id, destination_second_id),
+			)))
+			if link_key in linked_order_pairs:
+				continue
+			linked_order_pairs.add(link_key)
+
+			origin_order = ordering_variable(
+				event_key_fn(first_id),
+				event_key_fn(second_id),
+			)
+			destination_order = ordering_variable(
+				event_key_fn(destination_first_id),
+				event_key_fn(destination_second_id),
+			)
+			if origin_orientation < 0:
+				origin_order = 1 - origin_order
+			if destination_orientation < 0:
+				destination_order = 1 - destination_order
+			model.addConstr(origin_order == destination_order)
+
+	model.Params.MIPFocus = 1
+
 	return model, {
 		"x": x,
+		"event_time_bounds": event_time_bounds,
 		"delta_t": delta_t,
 		"a": a,
 		"ad": ad,
 	}
+
+def get_directed_edge(graph, origin_node_id, destination_node_id):
+	"""Return a route's directed infrastructure edge as ``(from, to, id)``."""
+	route_node_ids = tuple(graph.graph.get("route_node_ids", ()))
+	assigned_edges = tuple(graph.graph.get("assigned_edges", ()))
+	if len(assigned_edges) != max(0, len(route_node_ids) - 1):
+		raise ValueError(
+			"Route graph must have one assigned edge per consecutive node pair"
+		)
+
+	edge_ids = {
+		str(edge_id)
+		for first, second, edge_id in zip(
+			route_node_ids,
+			route_node_ids[1:],
+			assigned_edges,
+		)
+		if first == origin_node_id and second == destination_node_id
+	}
+	if not edge_ids:
+		raise KeyError(
+			f"Route has no directed segment {origin_node_id!r} "
+			f"->{destination_node_id!r}"
+		)
+	if len(edge_ids) > 1:
+		raise ValueError(
+			f"Route has multiple infrastructure edges for directed segment "
+			f"{origin_node_id!r}->{destination_node_id!r}: "
+			f"{sorted(edge_ids)!r}"
+		)
+	edge_id = next(iter(edge_ids))
+
+	nodes_by_id = {
+		attributes.get("node_id", node): node
+		for node, attributes in graph.nodes(data=True)
+	}
+	try:
+		origin = nodes_by_id[origin_node_id]
+		destination = nodes_by_id[destination_node_id]
+	except KeyError as error:
+		raise KeyError(
+			f"Route graph has no node ID {error.args[0]!r}"
+		) from error
+	edge_data = graph.get_edge_data(origin, destination)
+	if edge_data is None:
+		raise KeyError(
+			f"Route graph has no directed graph edge "
+			f"{origin_node_id!r}->{destination_node_id!r}"
+		)
+	if graph.is_multigraph():
+		graph_edge_ids = {
+			str(attributes.get("edge_id"))
+			for attributes in edge_data.values()
+			if attributes.get("edge_id") is not None
+		}
+	else:
+		graph_edge_ids = {
+			str(edge_data["edge_id"])
+		} if edge_data.get("edge_id") is not None else set()
+	if edge_id not in graph_edge_ids:
+		raise KeyError(
+			f"Assigned edge {edge_id!r} is not present on directed graph edge "
+			f"{origin_node_id!r}->{destination_node_id!r}"
+		)
+	return origin_node_id, destination_node_id, edge_id
+
+
+def _headway_ordering_variable_keys(
+	headway_edges,
+	event_key_to_dense_index,
+	event_key_fn,
+):
+	"""Return dense event-index pairs that need headway ordering variables."""
+	return list(dict.fromkeys(
+		(
+			event_key_to_dense_index[event_key_fn(first_id)],
+			event_key_to_dense_index[event_key_fn(second_id)],
+		)
+		for first_id, second_id in headway_edges
+	))
+
+
+def add_headway_transitivity_constraints(
+	model,
+	ordering_variables,
+	headway_edges,
+	events,
+	event_key_values,
+	event_key_fn,
+):
+	"""Add location-local transitivity cuts for triple headway orderings."""
+	event_key_to_dense_index = {
+		key: index for index, key in enumerate(event_key_values)
+	}
+	events_by_id = {
+		int(getattr(item, "event_id", event_id)): item
+		for event_id, item in enumerate(events)
+	}
+
+	def ordering_relation(first_id, second_id):
+		first_key = event_key_fn(first_id)
+		second_key = event_key_fn(second_id)
+		forward_pair = (
+			event_key_to_dense_index[first_key],
+			event_key_to_dense_index[second_key],
+		)
+		if forward_pair in ordering_variables:
+			return ordering_variables[forward_pair]
+		reverse_pair = (
+			event_key_to_dense_index[second_key],
+			event_key_to_dense_index[first_key],
+		)
+		if reverse_pair in ordering_variables:
+			return 1 - ordering_variables[reverse_pair]
+		return None
+
+	if not events_by_id:
+		return 0
+
+	event_ids_by_location = defaultdict(set)
+	for first_id, second_id in headway_edges:
+		if first_id not in events_by_id or second_id not in events_by_id:
+			continue
+		first = events_by_id[first_id]
+		second = events_by_id[second_id]
+		if first.location_id == second.location_id:
+			event_ids_by_location[first.location_id].update((
+				first_id,
+				second_id,
+			))
+
+	constraint_count = 0
+	for location_id, event_ids in event_ids_by_location.items():
+		for first_id, second_id, third_id in combinations(sorted(event_ids), 3):
+			first = events_by_id[first_id]
+			second = events_by_id[second_id]
+			third = events_by_id[third_id]
+			if len({
+				first.service_id_internal,
+				second.service_id_internal,
+				third.service_id_internal,
+			}) != 3:
+				continue
+
+			relations = (
+				ordering_relation(first_id, second_id),
+				ordering_relation(second_id, third_id),
+				ordering_relation(first_id, third_id),
+			)
+			if any(relation is None for relation in relations):
+				continue
+			first_before_second, second_before_third, first_before_third = relations
+
+			model.addConstr(
+				first_before_second
+				+ second_before_third
+				- first_before_third <= 1,
+				name=f"headway_transitivity[{constraint_count}]",
+			)
+			constraint_count += 1
+	return constraint_count
+
+
+def available_optimization_route_graphs(route_directory=None):
+	"""Return all available case-study graphs in stable filename order."""
+	if route_directory is None:
+		route_directory = INTERNAL_ROUTES_DIR
+	graph_pattern = f"{DEFAULT_ROUTE_GRAPH_FILE.stem}*.pkl"
+	route_graph_files = sorted(
+		path
+		for path in Path(route_directory).glob(graph_pattern)
+		if path.is_file()
+	)
+	if not route_graph_files:
+		raise FileNotFoundError(
+			"No case-study route graphs were found in "
+			f"{route_directory}; run Route_Construction_Timetable.py first."
+		)
+	return route_graph_files
+
+
+def _case_study_selection_label(route_graph_file):
+	stem = Path(route_graph_file).stem
+	prefix = DEFAULT_ROUTE_GRAPH_FILE.stem
+	if stem.startswith(f"{prefix}_"):
+		label = stem[len(prefix) + 1:]
+	else:
+		label = stem
+	label = re.sub(
+		r"(\d{2})-(\d{2})-\d{2}_to_(\d{2})-(\d{2})-\d{2}",
+		r"\1:\2-\3:\4",
+		label,
+	)
+	return label.replace("_", " ")
+
+
+def _filter_schedules_for_route_graph(route_graph_file):
+	stem = Path(route_graph_file).stem
+	return stem.startswith(DEFAULT_ROUTE_GRAPH_FILE.stem)
+
+
+def select_optimization_model(route_graph_files=None, selection=None):
+	"""Choose one available case-study route graph for optimization."""
+	if route_graph_files is None:
+		route_graph_files = available_optimization_route_graphs()
+	else:
+		route_graph_files = sorted(Path(path) for path in route_graph_files)
+	if not route_graph_files:
+		raise FileNotFoundError("No case-study route graphs are available.")
+
+	legacy_models = {
+		"standard": DEFAULT_ROUTE_GRAPH_FILE,
+		"core-two-stops-17-18":
+			DEFAULT_CORE_TWO_STOPS_17_18_ROUTE_GRAPH_FILE,
+		"standard-without-additional-routes":
+			DEFAULT_NO_ADDITIONAL_ROUTE_GRAPH_FILE,
+		"core-two-stops-17-18-without-additional-routes":
+			DEFAULT_CORE_TWO_STOPS_17_18_NO_ADDITIONAL_ROUTE_GRAPH_FILE,
+	}
+
+	def resolve_selection(value):
+		if value in legacy_models:
+			target = legacy_models[value]
+			for index, route_graph_file in enumerate(route_graph_files, start=1):
+				if route_graph_file == target:
+					return route_graph_file
+			raise ValueError(
+				f"The selected case study is not available: {target}"
+			)
+		if value.isdigit():
+			index = int(value)
+			if 1 <= index <= len(route_graph_files):
+				return route_graph_files[index - 1]
+		for route_graph_file in route_graph_files:
+			if value in (
+				route_graph_file.name,
+				route_graph_file.stem,
+				str(route_graph_file),
+			):
+				return route_graph_file
+		raise ValueError("Selection does not match an available case study.")
+
+	if selection is not None:
+		route_graph_file = resolve_selection(str(selection).strip())
+		return (
+			route_graph_file,
+			_filter_schedules_for_route_graph(route_graph_file),
+		)
+
+	while True:
+		print("Select a case study to optimize:")
+		for choice, route_graph_file in enumerate(route_graph_files, start=1):
+			print(
+				f"  {choice}. {_case_study_selection_label(route_graph_file)} "
+				f"({route_graph_file.name})"
+			)
+		choice = input(
+			f"Enter a number from 1 to {len(route_graph_files)}: "
+		).strip()
+		try:
+			route_graph_file = resolve_selection(choice)
+		except ValueError:
+			print(
+				f"Invalid choice. Enter a number from 1 to "
+				f"{len(route_graph_files)}."
+			)
+			continue
+		return (
+			route_graph_file,
+			_filter_schedules_for_route_graph(route_graph_file),
+		)
+
+
+def select_arnhem_platform_assignment():
+	"""Prompt independently for the Arnhem Centraal platform assignment."""
+	choice = _prompt_case_study_choice(
+		"Arnhem Centraal Routing:",
+		{"A": "Normal", "B": "Alternate"},
+	)
+	return "standard" if choice == "A" else "alternate"
+
+
+def _prompt_case_study_choice(question, options):
+	while True:
+		print(question)
+		for letter, label in options.items():
+			print(f"{letter}. {label}")
+		choice = input("Enter your choice: ").strip().upper()
+		if choice in options:
+			return choice
+		print(f"Invalid choice. Enter one of {', '.join(options)}.")
+
+
+def select_case_study_preferences(
+	route_directory=None,
+	arnhem_assignment=None,
+):
+	"""Prompt for train cohorts, time window, and Arnhem routing."""
+	route_directory = (
+		INTERNAL_ROUTES_DIR
+		if route_directory is None
+		else Path(route_directory)
+	)
+	maglev_selection = {
+		"A": "none",
+		"B": "odd",
+		"C": "all",
+	}[_prompt_case_study_choice(
+		"How many maglev trains:",
+		{
+			"A": "None",
+			"B": "only odd-numbered",
+			"C": "all",
+		},
+	)]
+	freight_selection = {
+		"A": "none",
+		"B": "odd",
+		"C": "all",
+	}[_prompt_case_study_choice(
+		"How many freight trains:",
+		{
+			"A": "None",
+			"B": "only odd-numbered",
+			"C": "all",
+		},
+	)]
+	window_choice = _prompt_case_study_choice(
+		"Time window:",
+		{
+			"A": "16:00-19:00",
+			"B": "17:00-18:00",
+		},
+	)
+	time_window_suffix = {
+		"A": "16-00-00_to_19-00-00",
+		"B": "17-00-00_to_18-00-00",
+	}[window_choice]
+	if arnhem_assignment is None:
+		arnhem_assignment = select_arnhem_platform_assignment()
+	if arnhem_assignment not in {"standard", "alternate"}:
+		raise ValueError(
+			f"Unknown Arnhem Centraal routing {arnhem_assignment!r}"
+		)
+
+	route_graph_file = case_study_route_graph_path(
+		route_directory / DEFAULT_ROUTE_GRAPH_FILE.name,
+		maglev_selection,
+		freight_selection,
+		time_window_suffix,
+		arnhem_assignment == "alternate",
+	)
+	if not route_graph_file.is_file():
+		raise FileNotFoundError(
+			f"No route graph exists for the selected case study: "
+			f"{route_graph_file}. Run Route_Construction_Timetable.py "
+			"to generate all case-study variants."
+		)
+	return route_graph_file, True
+
+
+def route_graph_file_for_arnhem_assignment(route_graph_file, assignment):
+	"""Select the matching standard or alternate Arnhem route graph."""
+	if assignment not in {"standard", "alternate"}:
+		raise ValueError(
+			f"Unknown Arnhem Centraal platform assignment {assignment!r}"
+		)
+	route_graph_file = Path(route_graph_file)
+	alternate_suffix = "_arnhem_alternate"
+	is_alternate = route_graph_file.stem.endswith(alternate_suffix)
+	if assignment == "alternate":
+		if is_alternate:
+			return route_graph_file
+		new_stem = f"{route_graph_file.stem}{alternate_suffix}"
+	else:
+		if not is_alternate:
+			return route_graph_file
+		new_stem = route_graph_file.stem[:-len(alternate_suffix)]
+	return route_graph_file.with_name(f"{new_stem}{route_graph_file.suffix}")
+
+
+def running_time_files_for_route_graph(route_graph_file):
+	"""Select running-time and braking data calculated for the chosen graph."""
+	route_graph_stem = Path(route_graph_file).stem
+	base_stem = DEFAULT_ROUTE_GRAPH_FILE.stem
+	if route_graph_stem == base_stem:
+		case_suffix = ""
+	elif route_graph_stem.startswith(f"{base_stem}_"):
+		case_suffix = route_graph_stem[len(base_stem):]
+	else:
+		case_suffix = f"_{route_graph_stem}"
+	return (
+		INTERNAL_RUNNING_TIME_DIR
+		/ f"running_time_between_nodes{case_suffix}.parquet",
+		INTERNAL_RUNNING_TIME_DIR
+		/ f"braking_times_by_node{case_suffix}.parquet",
+	)
+
 
 class event:
 	def __init__(
@@ -3261,6 +5798,7 @@ class event:
 		related_route_id=None,
 		node=None,
 		endpoint_type="station",
+		visit_index=None,
 	):
 		self.event_id = event_id
 		self.service_id_internal = service_id_internal
@@ -3276,6 +5814,7 @@ class event:
 		self.related_route_id = related_route_id
 		self.node = node
 		self.endpoint_type = endpoint_type
+		self.visit_index = visit_index
 		self.window_min: int | None = None
 		self.window_max: int | None = None
 
@@ -3294,4 +5833,69 @@ class event:
 		)
 
 if __name__ == "__main__":
-	main()
+	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument(
+		"--model",
+		help=(
+			"Select an available route graph by menu number, filename, or "
+			"filename stem, bypassing the case-study preference questions."
+		),
+	)
+	parser.add_argument(
+		"--arnhem-platforms",
+		choices=("standard", "alternate"),
+		help=(
+			"Override the Arnhem routing choice when selecting a case study."
+		),
+	)
+	parser.add_argument(
+		"--route-graph-file",
+		default=None,
+		help=(
+			"Route-graph pickle to optimize directly, bypassing case-study "
+			"selection."
+		),
+	)
+	parser.add_argument(
+		"--filter-schedules-to-route-graphs",
+		action="store_true",
+		help=(
+			"Keep only schedule rows corresponding to the selected route "
+			"graphs; use this when optimizing a deliberately filtered route set."
+		),
+	)
+	args = parser.parse_args()
+	if args.route_graph_file is not None:
+		if args.model is not None or args.arnhem_platforms is not None:
+			parser.error(
+				"--route-graph-file cannot be combined with --model or "
+				"--arnhem-platforms"
+			)
+		route_graph_file = args.route_graph_file
+		filter_schedules_to_route_graphs = (
+			args.filter_schedules_to_route_graphs
+		)
+	else:
+		if args.model is not None:
+			(
+				route_graph_file,
+				filter_schedules_to_route_graphs,
+			) = select_optimization_model(selection=args.model)
+			if args.arnhem_platforms is not None:
+				route_graph_file = route_graph_file_for_arnhem_assignment(
+					route_graph_file,
+					args.arnhem_platforms,
+				)
+		else:
+			(
+				route_graph_file,
+				filter_schedules_to_route_graphs,
+			) = select_case_study_preferences(
+				arnhem_assignment=args.arnhem_platforms,
+			)
+		if not Path(route_graph_file).is_file():
+			raise FileNotFoundError(route_graph_file)
+	main(
+		route_graph_file=route_graph_file,
+		filter_schedules_to_route_graphs=filter_schedules_to_route_graphs,
+	)

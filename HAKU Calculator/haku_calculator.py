@@ -4,6 +4,8 @@ Created on Sat Apr 20 22:49:46 2024
 @author: Joseph Thomas
 """
 
+from pathlib import Path
+
 import geopandas as gpd
 from shapely.ops import split
 import shapely
@@ -12,10 +14,20 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.interpolate import UnivariateSpline, CubicSpline
 
+HAKU_INPUT_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "inputs"
+    / "haku_calculator"
+    / "HAKU Calculator"
+)
+
 # Levitation in tons/m*train
 dpi_value = 200
 show_loading_bar = True
-levitator_specs = np.loadtxt("levitator_specs.csv", delimiter = ",")
+levitator_specs = np.loadtxt(
+    HAKU_INPUT_DIR / "levitator_specs.csv",
+    delimiter=",",
+)
 
 curviness_factor = 2.5 # back of the envelope for cars because you need to brake and then speed up again the whole time.
 
@@ -153,9 +165,9 @@ def calculate_route_data(file_name):
         file_name = file_name + ".gpx"
     
     if folder != "":
-        file_name = "Routes/" + folder + "/" + file_name
+        file_name = HAKU_INPUT_DIR / "Routes" / folder / file_name
     else:
-        file_name = "Routes/" + file_name
+        file_name = HAKU_INPUT_DIR / "Routes" / file_name
     
     if region == "EU":
         currency = "€"

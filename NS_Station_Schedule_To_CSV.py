@@ -1,11 +1,12 @@
-"""Export a full-day NS schedule and a route-construction-compatible CSV.
+"""Export a full-day rail schedule and a route-construction-compatible CSV.
 
-The script downloads and caches OVapi's open Netherlands GTFS timetable.
+The script downloads and retains OVapi's December 1, 2026 GTFS snapshot.
+Each route includes its GTFS service type in both output formats.
 The station input file may contain station names, station codes, or UIC codes,
 one per line. Empty lines and lines beginning with '#' are ignored.
 
 Example:
-    python NS_Station_Schedule_To_CSV.py --date 2026-11-26
+    python NS_Station_Schedule_To_CSV.py --date 2026-12-01
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import os
 import shutil
 import zipfile
 from datetime import date, datetime, timedelta
-from email.utils import formatdate
 from io import TextIOWrapper
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
@@ -27,19 +27,32 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from project_paths import (
+    INPUT_STATIONS_DIR,
+    INTERNAL_SCHEDULES_DIR,
+    OUTPUT_SCHEDULE_EXPORT_DIR,
+    cleanup_stale_output_files,
+)
 
-GTFS_FEED_URL = "https://gtfs.ovapi.nl/nl/gtfs-nl.zip"
+
+GTFS_SNAPSHOT_DATE = date(2026, 12, 1)
+GTFS_SNAPSHOT_FILE_NAME = f"NL-{GTFS_SNAPSHOT_DATE:%Y%m%d}.gtfs.zip"
+GTFS_FEED_URL = (
+    f"https://gtfs.ovapi.nl/nl/archive/{GTFS_SNAPSHOT_FILE_NAME}"
+)
 GTFS_CACHE_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "NS_Station_Schedule_To_CSV"
-GTFS_CACHE_FILE = GTFS_CACHE_DIR / "gtfs-nl.zip"
-GTFS_CACHE_MAX_AGE = timedelta(days=1)
+GTFS_CACHE_FILE = GTFS_CACHE_DIR / GTFS_SNAPSHOT_FILE_NAME
 GTFS_DOWNLOAD_TIMEOUT = 180
 GTFS_TIMEZONE = ZoneInfo("Europe/Amsterdam")
-DEFAULT_SCHEDULE_DATE = date(2026, 12, 1)
-CORE_STATIONS_FILE = Path("stations_core.txt")
-EXPANDED_STATIONS_FILE = Path("stations_expanded.txt")
-STATION_DATA_FILE = Path(__file__).with_name("stations-2023-09.csv")
+DEFAULT_SCHEDULE_DATE = GTFS_SNAPSHOT_DATE
+CORE_STATIONS_FILE = INPUT_STATIONS_DIR / "stations_core.txt"
+EXPANDED_STATIONS_FILE = INPUT_STATIONS_DIR / "stations_expanded.txt"
+STATION_DATA_FILE = INPUT_STATIONS_DIR / "stations-2023-09.csv"
+DEFAULT_PARQUET_OUTPUT = INTERNAL_SCHEDULES_DIR / "ns_station_schedule.parquet"
 OUTPUT_FIELDS = (
     "train_number",
+    "route_id",
+    "service_type",
     "vehicle",
     "event_time",
     "event_type",
@@ -52,6 +65,25 @@ GTFS_CORE_FILES = {"agency.txt", "routes.txt", "trips.txt", "stops.txt", "stop_t
 def normalise(value: Any) -> str:
     """Return a case-insensitive representation suitable for matching."""
     return str(value).strip().casefold() if value is not None else ""
+
+
+def canonical_service_type(route_name: str) -> str:
+    """Canonicalize known GTFS train classes, retaining other route labels."""
+    route_name = route_name.strip()
+    normalized_name = normalise(route_name)
+    if normalized_name == "ice" or normalized_name.startswith("ice "):
+        return "ICE"
+    if normalized_name == "sprinter" or normalized_name.startswith("sprinter "):
+        return "Sprinter"
+    if normalized_name.startswith("intercity"):
+        return "Intercity"
+    if normalized_name.startswith("ic"):
+        code = normalized_name[2:].replace(" ", "")
+        if code.startswith("d"):
+            code = code[1:]
+        if not code or code.isdigit():
+            return "Intercity"
+    return route_name
 
 
 def _unique_route_ids(base_ids: list[str]) -> list[str]:
@@ -172,8 +204,11 @@ def valid_gtfs_zip(path: Path) -> bool:
 
 def download_gtfs_feed(cache_path: Path = GTFS_CACHE_FILE) -> Path:
     cache_valid = cache_path.is_file() and valid_gtfs_zip(cache_path)
-    if cache_valid and datetime.now().timestamp() - cache_path.stat().st_mtime < GTFS_CACHE_MAX_AGE.total_seconds():
-        print(f"Using cached GTFS timetable: {cache_path}")
+    if cache_valid:
+        print(
+            f"Using cached GTFS snapshot for {GTFS_SNAPSHOT_DATE}: "
+            f"{cache_path}"
+        )
         return cache_path
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,8 +216,6 @@ def download_gtfs_feed(cache_path: Path = GTFS_CACHE_FILE) -> Path:
         "User-Agent": "NSStationSchedule/1.0 (local timetable export)",
         "Accept-Encoding": "gzip",
     }
-    if cache_valid:
-        headers["If-Modified-Since"] = formatdate(cache_path.stat().st_mtime, usegmt=True)
     request = Request(GTFS_FEED_URL, headers=headers)
     partial_path = cache_path.with_name(cache_path.name + ".part")
     try:
@@ -191,9 +224,16 @@ def download_gtfs_feed(cache_path: Path = GTFS_CACHE_FILE) -> Path:
                 content_length = response.headers.get("Content-Length")
                 if content_length and content_length.isdigit():
                     size_mb = int(content_length) / (1024 * 1024)
-                    print(f"Downloading GTFS timetable ({size_mb:.0f} MB) from {GTFS_FEED_URL}")
+                    print(
+                        f"Downloading GTFS snapshot for "
+                        f"{GTFS_SNAPSHOT_DATE} ({size_mb:.0f} MB) "
+                        f"from {GTFS_FEED_URL}"
+                    )
                 else:
-                    print(f"Downloading GTFS timetable from {GTFS_FEED_URL}")
+                    print(
+                        f"Downloading GTFS snapshot for "
+                        f"{GTFS_SNAPSHOT_DATE} from {GTFS_FEED_URL}"
+                    )
                 content_encoding = response.headers.get("Content-Encoding", "").casefold()
                 with partial_path.open("wb") as destination:
                     if content_encoding == "gzip":
@@ -202,10 +242,6 @@ def download_gtfs_feed(cache_path: Path = GTFS_CACHE_FILE) -> Path:
                     else:
                         shutil.copyfileobj(response, destination, length=1024 * 1024)
         except HTTPError as error:
-            if error.code == 304 and cache_valid:
-                os.utime(cache_path, None)
-                print(f"Cached GTFS timetable is current: {cache_path}")
-                return cache_path
             raise RuntimeError(
                 f"GTFS download failed ({error.code}) from {GTFS_FEED_URL}: {error.reason}"
             ) from error
@@ -215,12 +251,15 @@ def download_gtfs_feed(cache_path: Path = GTFS_CACHE_FILE) -> Path:
             ) from error
 
         if not valid_gtfs_zip(partial_path):
-            raise RuntimeError(f"Downloaded GTFS feed is invalid or incomplete: {GTFS_FEED_URL}")
+            raise RuntimeError(
+                f"Downloaded GTFS snapshot is invalid or incomplete: "
+                f"{GTFS_FEED_URL}"
+            )
         os.replace(partial_path, cache_path)
     finally:
         if partial_path.exists():
             partial_path.unlink()
-    print(f"Cached GTFS timetable: {cache_path}")
+    print(f"Cached GTFS snapshot for {GTFS_SNAPSHOT_DATE}: {cache_path}")
     return cache_path
 
 
@@ -267,22 +306,6 @@ def active_services_by_date(
     return active
 
 
-def ns_agency_ids(archive: zipfile.ZipFile) -> set[str]:
-    agency_ids = set()
-    for row in iter_gtfs_rows(archive, "agency.txt"):
-        name = normalise(row.get("agency_name"))
-        if (
-            name == "ns"
-            or name.startswith("ns ")
-            or "nederlandse spoorwegen" in name
-        ):
-            agency_ids.add((row.get("agency_id") or "").strip())
-    agency_ids.discard("")
-    if not agency_ids:
-        raise ValueError("No NS operator was found in the OVapi GTFS feed")
-    return agency_ids
-
-
 def is_rail_route(route_type: str) -> bool:
     try:
         value = int(route_type)
@@ -291,22 +314,21 @@ def is_rail_route(route_type: str) -> bool:
     return value == 2 or 100 <= value <= 117
 
 
-def ns_rail_routes(
+def rail_routes(
     archive: zipfile.ZipFile,
 ) -> dict[str, str]:
-    operator_ids = ns_agency_ids(archive)
+    """Return all train routes, regardless of the operating agency."""
     routes = {}
     for row in iter_gtfs_rows(archive, "routes.txt"):
         route_id = (row.get("route_id") or "").strip()
-        agency_id = (row.get("agency_id") or "").strip()
-        if route_id and agency_id in operator_ids and is_rail_route(row.get("route_type", "")):
+        if route_id and is_rail_route(row.get("route_type", "")):
             routes[route_id] = (
                 row.get("route_short_name")
                 or row.get("route_long_name")
                 or route_id
             ).strip()
     if not routes:
-        raise ValueError("No NS rail routes were found in the OVapi GTFS feed")
+        raise ValueError("No rail routes were found in the OVapi GTFS feed")
     return routes
 
 
@@ -358,7 +380,15 @@ def selected_gtfs_stops(
             if info:
                 break
         if info:
-            selected[stop_id] = (info, (stop.get("platform_code") or "").strip())
+            platform = next(
+                (
+                    (candidate.get("platform_code") or "").strip()
+                    for candidate in candidates
+                    if (candidate.get("platform_code") or "").strip()
+                ),
+                "",
+            )
+            selected[stop_id] = (info, platform)
             matched_codes.add(normalise(info[0]))
 
     missing = [
@@ -389,89 +419,63 @@ def gtfs_event_datetime(service_date: date, value: str) -> datetime:
     return midnight + timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
 
-def _record_gtfs_stop_context(
-    contexts: dict[str, dict[str, Any]],
-    trip_id: str,
-    stop_time: dict[str, str],
-    stop_id: str,
-    expanded_stop_info: dict[str, tuple[tuple[str, str], str]],
-) -> None:
-    sequence_value = (stop_time.get("stop_sequence") or "").strip()
-    try:
-        sequence = int(sequence_value)
-    except ValueError as error:
-        raise ValueError(
-            f"Invalid stop_sequence for trip {trip_id!r}: "
-            f"{sequence_value!r}"
-        ) from error
-
-    context = contexts.setdefault(
-        trip_id,
-        {
-            "selected_station_codes": set(),
-            "selected_sequence_min": None,
-            "selected_sequence_max": None,
-            "outside_stop_count": 0,
-            "outside_sequences": set(),
-            "outside_sequence_min": None,
-            "outside_sequence_max": None,
-        },
+def _route_event_order_key(event: dict[str, Any]) -> tuple[Any, ...]:
+    sequence = event.get("_stop_sequence")
+    if sequence is not None:
+        return (
+            0,
+            int(sequence),
+            0 if event.get("event_type") == "arrival" else 1,
+        )
+    return (
+        1,
+        datetime.fromisoformat(event["event_time"]),
+        0 if event.get("event_type") == "arrival" else 1,
     )
-    if stop_id in expanded_stop_info:
-        station_code = normalise(expanded_stop_info[stop_id][0][0])
-        context["selected_station_codes"].add(station_code)
-        if context["selected_sequence_min"] is None:
-            context["selected_sequence_min"] = sequence
-            context["selected_sequence_max"] = sequence
-        else:
-            context["selected_sequence_min"] = min(
-                context["selected_sequence_min"], sequence
-            )
-            context["selected_sequence_max"] = max(
-                context["selected_sequence_max"], sequence
-            )
-    else:
-        context["outside_stop_count"] += 1
-        context["outside_sequences"].add(sequence)
-        if context["outside_sequence_min"] is None:
-            context["outside_sequence_min"] = sequence
-            context["outside_sequence_max"] = sequence
-        else:
-            context["outside_sequence_min"] = min(
-                context["outside_sequence_min"], sequence
-            )
-            context["outside_sequence_max"] = max(
-                context["outside_sequence_max"], sequence
-            )
 
 
-def _finalize_gtfs_stop_context(context: dict[str, Any]) -> dict[str, Any]:
-    selected_sequence_min = context["selected_sequence_min"]
-    selected_sequence_max = context["selected_sequence_max"]
-    outside_sequence_min = context["outside_sequence_min"]
-    outside_sequence_max = context["outside_sequence_max"]
-    return {
-        "selected_station_count": len(context["selected_station_codes"]),
-        "outside_stop_count": context["outside_stop_count"],
-        "outside_between_area": (
-            selected_sequence_min is not None
-            and selected_sequence_max is not None
-            and any(
-                selected_sequence_min < sequence < selected_sequence_max
-                for sequence in context["outside_sequences"]
+def _deduplicate_identical_route_schedules(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    events_by_route: dict[Any, list[dict[str, Any]]] = {}
+    for row in rows:
+        events_by_route.setdefault(row["_route_key"], []).append(row)
+
+    route_schedules = []
+    for route_key, events in events_by_route.items():
+        train_number = str(events[0]["train_number"])
+        ordered_events = sorted(events, key=_route_event_order_key)
+        signature = tuple(
+            (
+                datetime.fromisoformat(event["event_time"]).isoformat(),
+                normalise(event.get("event_type")),
+                normalise(event.get("station")),
+                normalise(event.get("platform")),
             )
+            for event in ordered_events
+        )
+        route_schedules.append((route_key, train_number, signature))
+
+    retained_route_keys = set()
+    seen_schedules = set()
+    for route_key, train_number, signature in sorted(
+        route_schedules,
+        key=lambda item: (
+            normalise(item[1]),
+            item[1],
+            str(item[0]),
         ),
-        "outside_before_area": (
-            outside_sequence_min is not None
-            and selected_sequence_min is not None
-            and outside_sequence_min < selected_sequence_min
-        ),
-        "outside_after_area": (
-            outside_sequence_max is not None
-            and selected_sequence_max is not None
-            and outside_sequence_max > selected_sequence_max
-        ),
-    }
+    ):
+        schedule_key = (normalise(train_number), signature)
+        if schedule_key in seen_schedules:
+            continue
+        seen_schedules.add(schedule_key)
+        retained_route_keys.add(route_key)
+
+    return [
+        row for row in rows
+        if row["_route_key"] in retained_route_keys
+    ]
 
 
 def gtfs_rows_for_date(
@@ -489,23 +493,13 @@ def gtfs_rows_for_date(
     if not service_dates_by_id:
         return []
 
-    routes = ns_rail_routes(archive)
+    routes = rail_routes(archive)
     core_aliases, core_by_code = selected_station_aliases(core_stations)
     expanded_aliases, expanded_by_code = selected_station_aliases(expanded_stations)
     aliases = {**core_aliases, **expanded_aliases}
     all_stations_by_code = {**core_by_code, **expanded_by_code}
     stop_info = selected_gtfs_stops(archive, aliases, all_stations_by_code)
-    core_stop_ids = {
-        stop_id
-        for stop_id, (station, _) in stop_info.items()
-        if normalise(station[0]) in core_by_code
-    }
-    expanded_stop_info = {
-        stop_id: info
-        for stop_id, info in stop_info.items()
-        if normalise(info[0][0]) in expanded_by_code
-    }
-    trips: dict[str, tuple[str, str]] = {}
+    trips: dict[str, tuple[str, str, str]] = {}
     for row in iter_gtfs_rows(archive, "trips.txt"):
         trip_id = (row.get("trip_id") or "").strip()
         service_id = (row.get("service_id") or "").strip()
@@ -522,74 +516,48 @@ def gtfs_rows_for_date(
             ).strip()
             if not train_number:
                 train_number = trip_id
-            trips[trip_id] = (service_id, train_number)
+            trips[trip_id] = (
+                service_id,
+                train_number,
+                canonical_service_type(routes[route_id]),
+            )
 
-    core_trip_ids: set[str] = set()
-    trip_stop_contexts = {}
+    study_area_trip_ids: set[str] = set()
     for stop_time in iter_gtfs_rows(archive, "stop_times.txt"):
         trip_id = (stop_time.get("trip_id") or "").strip()
         if trip_id not in trips:
             continue
         stop_id = (stop_time.get("stop_id") or "").strip()
-        _record_gtfs_stop_context(
-            trip_stop_contexts,
-            trip_id,
-            stop_time,
-            stop_id,
-            expanded_stop_info,
-        )
-        if stop_id in core_stop_ids:
-            core_trip_ids.add(trip_id)
-    route_context_by_trip = {
-        trip_id: _finalize_gtfs_stop_context(context)
-        for trip_id, context in trip_stop_contexts.items()
-    }
-    excluded_trip_ids = set()
-    # Custom exception: exclude trips serving both Woerden and Utrecht
-    # Centraal.
-    woerden_utrecht_centraal_codes = {
-        normalise(station_code("Woerden")),
-        normalise(station_code("Utrecht Centraal")),
-    }
-    for trip_id in core_trip_ids:
-        if route_context_by_trip[trip_id]["outside_between_area"]:
-            excluded_trip_ids.add(trip_id)
-            print(
-                f"[Route check] Skipping train {trips[trip_id][1]}: "
-                "expanded-area stops are split into separate sets by stops "
-                "outside the expanded study area."
-            )
-        elif woerden_utrecht_centraal_codes.issubset(
-            trip_stop_contexts[trip_id]["selected_station_codes"]
-        ):
-            excluded_trip_ids.add(trip_id)
-            print(
-                f"[Route check] Skipping train {trips[trip_id][1]}: "
-                "custom exclusion for trips serving both Woerden and "
-                "Utrecht Centraal."
-            )
+        if stop_id in stop_info:
+            study_area_trip_ids.add(trip_id)
 
-    expanded_events_by_trip: dict[
+    study_area_events_by_trip: dict[
         str, list[tuple[dict[str, str], tuple[tuple[str, str], str]]]
     ] = {}
     for stop_time in iter_gtfs_rows(archive, "stop_times.txt"):
         trip_id = (stop_time.get("trip_id") or "").strip()
-        if trip_id not in core_trip_ids or trip_id in excluded_trip_ids:
+        if trip_id not in study_area_trip_ids:
             continue
         stop_id = (stop_time.get("stop_id") or "").strip()
-        if stop_id in expanded_stop_info:
-            expanded_events_by_trip.setdefault(trip_id, []).append(
-                (stop_time, expanded_stop_info[stop_id])
+        if stop_id in stop_info:
+            study_area_events_by_trip.setdefault(trip_id, []).append(
+                (stop_time, stop_info[stop_id])
             )
 
     rows: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str, str, str]] = set()
-    for trip_id in sorted(core_trip_ids):
-        service_id, train_number = trips[trip_id]
-        route_context = route_context_by_trip[trip_id]
-        for stop_time, ((code, name), platform) in expanded_events_by_trip.get(
+    seen: set[tuple[str, str, int, str, str, str, str, str]] = set()
+    for trip_id in sorted(study_area_trip_ids):
+        service_id, train_number, service_type = trips[trip_id]
+        for stop_time, ((code, name), platform) in study_area_events_by_trip.get(
             trip_id, []
         ):
+            try:
+                stop_sequence = int(stop_time["stop_sequence"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Invalid stop_sequence for trip {trip_id!r}: "
+                    f"{stop_time.get('stop_sequence')!r}"
+                ) from error
             for service_date in sorted(service_dates_by_id[service_id]):
                 for event_type, field in (
                     ("arrival", "arrival_time"),
@@ -604,6 +572,8 @@ def gtfs_rows_for_date(
                     event_time = timestamp.isoformat(timespec="seconds")
                     row_key = (
                         trip_id,
+                        service_date.isoformat(),
+                        stop_sequence,
                         train_number,
                         event_time,
                         event_type,
@@ -616,131 +586,36 @@ def gtfs_rows_for_date(
                     rows.append(
                         {
                             "train_number": train_number,
-                            "_route_key": (
-                                trip_id,
-                                service_date.isoformat(),
-                            ),
+                            "_route_key": (trip_id, service_date.isoformat()),
+                            "service_type": service_type,
                             "vehicle": "",
                             "event_time": event_time,
                             "event_type": event_type,
                             "station": name,
                             "platform": platform,
-                            "_route_context": route_context,
+                            "_stop_sequence": stop_sequence,
                         }
                     )
-    return _filter_route_rows_for_export(rows)
+    rows = _deduplicate_identical_route_schedules(rows)
+    route_ids = _route_output_ids(rows)
+    for row in rows:
+        row["route_id"] = route_ids[row["_route_key"]]
+    return rows
 
 
-def _check_routes_for_study_area_exclusions(
-    events_by_route: dict[Any, list[dict[str, Any]]],
-    route_id_by_instance: dict[Any, str],
-) -> set[Any]:
-    skipped_routes = set()
-    for route_key, route_events in events_by_route.items():
-        station_calls = []
-        for event in route_events:
-            station = (event.get("station") or "").strip()
-            if station and (
-                not station_calls
-                or normalise(station_calls[-1]) != normalise(station)
-            ):
-                station_calls.append(station)
-        train_id = route_id_by_instance[route_key]
-        context = next(
-            (
-                event.get("_route_context")
-                for event in route_events
-                if event.get("_route_context") is not None
-            ),
-            None,
-        )
-        if context and context.get("outside_between_area", False):
-            skipped_routes.add(route_key)
-            print(
-                f"[Route check] Skipping train {train_id}: expanded-area "
-                "stops are split into separate sets by stops outside the "
-                "expanded study area."
-            )
-            continue
-        if len(station_calls) > 1:
-            continue
-
-        skipped_routes.add(route_key)
-        if not station_calls:
-            print(
-                f"[Route check] Skipping train {train_id}: the output "
-                "schedule has no study-area station stops."
-            )
-            continue
-        station = station_calls[0]
-        if context is None:
-            print(
-                f"[Route check] Skipping train {train_id}: it has one "
-                "selected-area "
-                f"station stop ({station}), but full-trip GTFS context is "
-                "unavailable."
-            )
-        elif context["selected_station_count"] > 1:
-            print(
-                f"[Route check] Skipping train {train_id}: it has one "
-                "selected-area "
-                f"station stop ({station}), but GTFS lists "
-                f"{context['selected_station_count']} selected-area stations "
-                "on the trip; other in-area stops are missing from this CSV."
-            )
-        elif context["outside_stop_count"]:
-            if (
-                context["outside_before_area"]
-                and context["outside_after_area"]
-            ):
-                direction = "before and after"
-                movement = "passes through"
-            elif context["outside_after_area"]:
-                direction = "after"
-                movement = "continues beyond"
-            elif context["outside_before_area"]:
-                direction = "before"
-                movement = "originates outside"
-            else:
-                direction = "on the trip"
-                movement = "includes"
-            print(
-                f"[Route check] Skipping train {train_id}: its only "
-                f"selected-area station stop is {station}; GTFS lists "
-                f"{context['outside_stop_count']} stop(s) outside the "
-                f"selected area {direction}, so the trip {movement} the "
-                "study area. One-stop routes are omitted from the schedule."
-            )
-        else:
-            print(
-                f"[Route check] Skipping train {train_id}: it has one "
-                "selected-area station "
-                f"stop ({station}), and GTFS shows no other selected-area "
-                "or outside-area stops; this appears to be an incomplete "
-                "trip in the source data."
-            )
-    return skipped_routes
-
-
-def _filter_route_rows_for_export(
-    rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    events_by_route = {}
+def _route_output_ids(rows: list[dict[str, Any]]) -> dict[Any, str]:
     route_base_ids = {}
     for row in rows:
-        route_key = row["_route_key"]
-        events_by_route.setdefault(route_key, []).append(row)
-        route_base_ids[route_key] = row["train_number"]
-
+        route_base_ids[row["_route_key"]] = row["train_number"]
     route_instances = sorted(
-        events_by_route,
+        route_base_ids,
         key=lambda route_key: (
             route_base_ids[route_key].casefold(),
             route_base_ids[route_key],
             route_key,
         ),
     )
-    route_id_by_instance = dict(
+    return dict(
         zip(
             route_instances,
             _unique_route_ids(
@@ -748,28 +623,14 @@ def _filter_route_rows_for_export(
             ),
         )
     )
-    for route_events in events_by_route.values():
-        route_events.sort(
-            key=lambda event: (
-                datetime.fromisoformat(event["event_time"]),
-                0 if event["event_type"] == "arrival" else 1,
-            )
-        )
-    skipped_routes = _check_routes_for_study_area_exclusions(
-        events_by_route,
-        route_id_by_instance,
-    )
-    return [
-        row for row in rows
-        if row["_route_key"] not in skipped_routes
-    ]
 
 
 def write_route_schedule_csv(
     rows: list[dict[str, Any]],
     output_file: Path,
 ) -> None:
-    """Write route blocks, omitting all trips with fewer than two area stops."""
+    """Write the full route blocks in the existing timetable format."""
+    rows = _deduplicate_identical_route_schedules(rows)
     events_by_route = {}
     route_base_ids = {}
     for row in rows:
@@ -800,36 +661,9 @@ def write_route_schedule_csv(
         ),
     )
     for route_events in events_by_route.values():
-        route_events.sort(
-            key=lambda event: (
-                datetime.fromisoformat(event["event_time"]),
-                0 if event["event_type"] == "arrival" else 1,
-            )
-        )
-    skipped_routes = _check_routes_for_study_area_exclusions(
-        events_by_route,
-        route_id_by_instance,
-    )
-    route_instances = [
-        route_key
-        for route_key in route_instances
-        if route_key not in skipped_routes
-    ]
-    route_ids = _unique_route_ids(
-        [route_base_ids[route_key] for route_key in route_instances]
-    )
-    route_id_by_instance = dict(zip(route_instances, route_ids))
-    route_instances.sort(
-        key=lambda route_key: (
-            min(
-                datetime.fromisoformat(event["event_time"])
-                for event in events_by_route[route_key]
-            ),
-            route_id_by_instance[route_key].casefold(),
-            route_id_by_instance[route_key],
-        ),
-    )
+        route_events.sort(key=_route_event_order_key)
 
+    output_file.parent.mkdir(parents=True, exist_ok=True)
     with output_file.open("w", encoding="utf-8-sig", newline="") as csv_file:
         writer = csv.writer(csv_file)
         header = []
@@ -837,15 +671,18 @@ def write_route_schedule_csv(
             if index:
                 header.append("")
             header.extend(
-                ("", route_id_by_instance[route_key], "Time", "Platform")
+                (
+                    "",
+                    route_id_by_instance[route_key],
+                    "Time",
+                    "Platform",
+                    "Service type",
+                    events_by_route[route_key][0].get("service_type", ""),
+                )
             )
         writer.writerow(header)
 
         if not route_instances:
-            print(
-                "[Route check] No routes remain after applying "
-                "study-area route exclusions."
-            )
             return
 
         row_count = max(
@@ -874,10 +711,12 @@ def write_route_schedule_csv(
                             event["station"],
                             timestamp.strftime("%H:%M:%S"),
                             event["platform"],
+                            "",
+                            "",
                         )
                     )
                 else:
-                    output_row.extend(("", "", "", ""))
+                    output_row.extend(("", "", "", "", "", ""))
             writer.writerow(output_row)
 
 
@@ -900,7 +739,7 @@ def export_schedule(
 
     if not rows:
         raise ValueError(
-            f"No NS train departures were found for {requested_date}"
+            f"No train departures were found for {requested_date}"
         )
 
     routes_without_platforms: dict[str, set[str]] = {}
@@ -928,14 +767,26 @@ def export_schedule(
         )
     )
     print(f"Using scheduled timetable for {requested_date} (Europe/Amsterdam)")
+    if human_readable_output_file is None:
+        human_readable_output_file = (
+            OUTPUT_SCHEDULE_EXPORT_DIR
+            / f"{output_file.stem}_{requested_date}_routes.csv"
+        )
+    cleanup_stale_output_files(
+        (
+            (INTERNAL_SCHEDULES_DIR, "ns_station_schedule*.parquet"),
+            (
+                OUTPUT_SCHEDULE_EXPORT_DIR,
+                "ns_station_schedule*_routes.csv",
+            ),
+        ),
+        keep_paths=(output_file, human_readable_output_file),
+    )
+    output_file.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows, columns=OUTPUT_FIELDS).to_parquet(
         output_file,
         index=False,
     )
-    if human_readable_output_file is None:
-        human_readable_output_file = output_file.with_name(
-            f"{output_file.stem}_{requested_date}_routes.csv"
-        )
     write_route_schedule_csv(rows, human_readable_output_file)
     print(f"Wrote route schedule to {human_readable_output_file}")
     return len(rows)
@@ -953,15 +804,18 @@ def parse_service_date(value: str) -> date:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Find trains serving core stations and export their full-day schedule "
-            "at expanded stations."
+            "Export the full-day schedule for every rail trip stopping in the "
+            "expanded case-study area."
         )
     )
     parser.add_argument(
         "--core-stations-file",
         type=Path,
         default=CORE_STATIONS_FILE,
-        help=f"Station list used to select trains (default: {CORE_STATIONS_FILE})",
+        help=(
+            "Core station list included in the exported case-study stops "
+            f"(default: {CORE_STATIONS_FILE})"
+        ),
     )
     parser.add_argument(
         "--expanded-stations-file",
@@ -970,7 +824,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=EXPANDED_STATIONS_FILE,
         help=(
-            "Station list whose stops are exported for selected trains "
+            "Expanded station list whose stops are exported "
             f"(default: {EXPANDED_STATIONS_FILE})"
         ),
     )
@@ -978,7 +832,7 @@ def parse_args() -> argparse.Namespace:
         "-o",
         "--output",
         type=Path,
-        default=Path("ns_station_schedule.parquet"),
+        default=DEFAULT_PARQUET_OUTPUT,
         help="Full-day event-level Parquet output",
     )
     parser.add_argument(

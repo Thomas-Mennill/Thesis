@@ -29,20 +29,26 @@ from shapely.ops import transform
 from shapely.strtree import STRtree
 
 from Route_Construction import write_platform_assignment_map
-
-
-DEFAULT_SECTION_NAMES_FILE = "case_study_section_names.txt"
-DEFAULT_BETWEEN_STATION_FOLDER = "between_station_sections"
-DEFAULT_STATION_NODES_FOLDER = "station_nodes"
-DEFAULT_OUTPUT_GRAPH = "case_study_network.gpickle"
-DEFAULT_OUTPUT_GEOJSON = "case_study_network.geojson"
-DEFAULT_OUTPUT_MAP = "case_study_network_map.html"
-DEFAULT_OUTPUT_PLATFORM_ASSIGNMENT_MAP = Path(__file__).with_name(
-    "platform_assignment_map.html"
+from project_paths import (
+    INPUT_NETWORK_DIR,
+    MAPS_DIR,
+    OUTPUT_NETWORK_REASSEMBLY_DIR,
+    OUTPUT_NETWORK_SPLIT_DIR,
+    INTERNAL_NETWORK_DIR,
+    cleanup_stale_output_files,
 )
-DEFAULT_SWITCH_GEOJSON = "NL_Switches.geojson"
-DEFAULT_PLATFORM_SOURCE = "third_try_filtered_data.geojson"
-DEFAULT_PLATFORM_FALLBACK_SOURCE = "NL_Railway_Data_Signals.geojson"
+
+
+DEFAULT_SECTION_NAMES_FILE = OUTPUT_NETWORK_SPLIT_DIR / "case_study_section_names.txt"
+DEFAULT_BETWEEN_STATION_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "between_station_sections"
+DEFAULT_STATION_NODES_FOLDER = OUTPUT_NETWORK_SPLIT_DIR / "station_nodes"
+DEFAULT_OUTPUT_GRAPH = INTERNAL_NETWORK_DIR / "case_study_network.gpickle"
+DEFAULT_OUTPUT_GEOJSON = OUTPUT_NETWORK_REASSEMBLY_DIR / "case_study_network.geojson"
+DEFAULT_OUTPUT_MAP = MAPS_DIR / "case_study_network_map.html"
+DEFAULT_OUTPUT_PLATFORM_ASSIGNMENT_MAP = MAPS_DIR / "platform_assignment_map.html"
+DEFAULT_SWITCH_GEOJSON = INPUT_NETWORK_DIR / "NL_Switches.geojson"
+DEFAULT_PLATFORM_SOURCE = OUTPUT_NETWORK_SPLIT_DIR / "third_try_filtered_data.geojson"
+DEFAULT_PLATFORM_FALLBACK_SOURCE = INPUT_NETWORK_DIR / "NL_Railway_Data_Signals.geojson"
 DEFAULT_ROOT_STATIONS = (
     "Arnhem Centraal",
     "Utrecht Centraal",
@@ -387,7 +393,9 @@ def assign_network_ids(graph):
 
 def write_graph(graph, output_graph):
     remove_attributes(graph)
-    with Path(output_graph).open("wb") as handle:
+    output_graph = Path(output_graph)
+    output_graph.parent.mkdir(parents=True, exist_ok=True)
+    with output_graph.open("wb") as handle:
         pickle.dump(graph, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
@@ -721,6 +729,8 @@ def write_network_map(graph, output_html=DEFAULT_OUTPUT_MAP, color_by_speed=Fals
     ]
     network_map.fit_bounds(bounds)
     folium.LayerControl().add_to(network_map)
+    output_html = Path(output_html)
+    output_html.parent.mkdir(parents=True, exist_ok=True)
     network_map.save(output_html)
 
 
@@ -772,6 +782,23 @@ def main():
     )
     args = parser.parse_args()
 
+    cleanup_stale_output_files(
+        (
+            (INTERNAL_NETWORK_DIR, "case_study_network*.gpickle"),
+            (
+                OUTPUT_NETWORK_REASSEMBLY_DIR,
+                "case_study_network*.geojson",
+            ),
+            (MAPS_DIR, "case_study_network_map*.html"),
+            (MAPS_DIR, "platform_assignment_map*.html"),
+        ),
+        keep_paths=(
+            args.output_graph,
+            args.output_geojson,
+            args.output_map,
+            args.platform_assignment_map,
+        ),
+    )
     graph = reassemble_network(
         section_names_file=args.section_names_file,
         between_station_folder=args.between_station_folder,

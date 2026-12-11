@@ -15,15 +15,18 @@ import folium
 import networkx as nx
 from shapely.geometry import Point
 
+from project_paths import (
+    INTERNAL_NETWORK_DIR,
+    INTERNAL_ROUTES_DIR,
+    MAPS_DIR,
+    OUTPUT_SCHEDULE_EXPORT_DIR,
+)
+
 TIME_WINDOW_START = None
 TIME_WINDOW_END = None
 TIME_WINDOW_DWELL_OVERLAP = True
-DEFAULT_TIMETABLE = Path(__file__).with_name(
-    "ns_station_schedule_2026-11-27_routes.csv"
-)
-DEFAULT_PLATFORM_ASSIGNMENT_MAP = Path(__file__).with_name(
-    "platform_assignment_map.html"
-)
+DEFAULT_TIMETABLE = OUTPUT_SCHEDULE_EXPORT_DIR / "ns_station_schedule_2026-11-27_routes.csv"
+DEFAULT_PLATFORM_ASSIGNMENT_MAP = MAPS_DIR / "platform_assignment_map.html"
 
 
 def load_timetable_routes(csv_file):
@@ -198,15 +201,23 @@ def _time_seconds(value, description):
     if isinstance(value, time):
         parsed = value
     elif isinstance(value, str):
+        value = value.strip()
+        parts = value.split(":")
+        if (
+            len(parts) in {2, 3}
+            and len(parts[0]) == 1
+            and parts[0].isdigit()
+        ):
+            value = f"0{value}"
         try:
-            parsed = time.fromisoformat(value.strip())
+            parsed = time.fromisoformat(value)
         except ValueError as error:
             raise ValueError(
-                f"Invalid {description} {value!r}; use HH:MM:SS"
+                f"Invalid {description} {value!r}; use HH:MM or HH:MM:SS"
             ) from error
     else:
         raise ValueError(
-            f"Invalid {description} {value!r}; use HH:MM:SS"
+            f"Invalid {description} {value!r}; use HH:MM or HH:MM:SS"
         )
     if parsed.tzinfo is not None:
         raise ValueError(f"{description.capitalize()} must not include a timezone")
@@ -224,12 +235,52 @@ def _time_is_in_window(value, window_start, window_end):
     return value >= window_start or value <= window_end
 
 
+def _time_range_overlaps_window(
+    start,
+    end,
+    window_start,
+    window_end,
+):
+    day_seconds = 24 * 60 * 60
+    if end < start:
+        end += day_seconds
+    if window_end < window_start:
+        window_end += day_seconds
+    return any(
+        max(start + event_shift, window_start + window_shift)
+        <= min(end + event_shift, window_end + window_shift)
+        for event_shift in (-day_seconds, 0, day_seconds)
+        for window_shift in (-day_seconds, 0, day_seconds)
+    )
+
+
 def _stop_overlaps_time_window(
     stop,
     window_start,
     window_end,
     dwell_overlap,
 ):
+    pass_through_start = stop.get("pass_through_earliest_time")
+    pass_through_end = stop.get("pass_through_latest_time")
+    if pass_through_start is not None or pass_through_end is not None:
+        start = (
+            _time_seconds(pass_through_start, "pass-through earliest time")
+            if pass_through_start is not None
+            else _time_seconds(pass_through_end, "pass-through latest time")
+        )
+        end = (
+            _time_seconds(pass_through_end, "pass-through latest time")
+            if pass_through_end is not None
+            else start
+        )
+        if _time_range_overlaps_window(
+            start,
+            end,
+            window_start,
+            window_end,
+        ):
+            return True
+
     arrival = stop.get("arrival_time")
     departure = stop.get("departure_time")
     arrival_seconds = (
@@ -238,6 +289,32 @@ def _stop_overlaps_time_window(
     departure_seconds = (
         _time_seconds(departure, "departure time") if departure else None
     )
+    has_time_window = False
+    for event_type in ("arrival", "departure"):
+        earliest = stop.get(f"{event_type}_earliest_time")
+        latest = stop.get(f"{event_type}_latest_time")
+        if earliest is None and latest is None:
+            continue
+        has_time_window = True
+        earliest_seconds = (
+            _time_seconds(earliest, f"earliest {event_type} time")
+            if earliest is not None
+            else _time_seconds(latest, f"latest {event_type} time")
+        )
+        latest_seconds = (
+            _time_seconds(latest, f"latest {event_type} time")
+            if latest is not None
+            else earliest_seconds
+        )
+        if _time_range_overlaps_window(
+            earliest_seconds,
+            latest_seconds,
+            window_start,
+            window_end,
+        ):
+            return True
+    if has_time_window:
+        return False
     if arrival_seconds is None or departure_seconds is None or not dwell_overlap:
         return any(
             _time_is_in_window(event_time, window_start, window_end)
@@ -299,7 +376,19 @@ def filter_routes_by_time_window(
             station = _station_name(stop.get("station"))
             if station not in case_study_stations:
                 continue
-            if not stop.get("arrival_time") and not stop.get("departure_time"):
+            if not any(
+                stop.get(key) is not None
+                for key in (
+                    "arrival_time",
+                    "departure_time",
+                    "arrival_earliest_time",
+                    "arrival_latest_time",
+                    "departure_earliest_time",
+                    "departure_latest_time",
+                    "pass_through_earliest_time",
+                    "pass_through_latest_time",
+                )
+            ):
                 raise ValueError(
                     f"Train {route['train_id']!r} has no scheduled time for "
                     f"case-study station {stop.get('station')!r}"
@@ -606,6 +695,8 @@ def write_platform_assignment_map(
         [min(latitudes), min(longitudes)],
         [max(latitudes), max(longitudes)],
     ])
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
     network_map.save(output_file)
     return output_file
 
@@ -789,7 +880,7 @@ def _shortest_route_for_stops(
 
 def assign_routes(
     routes,
-    network_graph_file="case_study_network.gpickle",
+    network_graph_file=INTERNAL_NETWORK_DIR / "case_study_network.gpickle",
     minimum_junction_angle=90.0,
 ):
     """Assign the shortest feasible path for each timetable route."""
@@ -824,6 +915,9 @@ def build_route_graphs(assignments, network_graph_file):
             "train_id": train_id,
             "station_stops": copy.deepcopy(
                 assignment.get("station_stops", ())
+            ),
+            "pass_through_stops": copy.deepcopy(
+                assignment.get("pass_through_stops", ())
             ),
             "assigned_edges": list(assignment["edge_ids"]),
             "route_node_ids": list(assignment["node_ids"]),
@@ -1106,23 +1200,32 @@ def build_station_junction_graph(route_graphs, infrastructure_graph, station_sto
 
 def write_station_graph(station_graph, output_file):
     """Write the station-level directed multigraph to a pickle file."""
-    with Path(output_file).open("wb") as handle:
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    with output_file.open("wb") as handle:
         pickle.dump(station_graph, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def write_route_graphs(route_graphs, output_file="case_study_route_graphs.pkl"):
+def write_route_graphs(
+    route_graphs,
+    output_file=INTERNAL_ROUTES_DIR / "case_study_route_graphs.pkl",
+):
     """Write the per-train route graphs and their complete attributes."""
-    with Path(output_file).open("wb") as handle:
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    with output_file.open("wb") as handle:
         pickle.dump(route_graphs, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def assign_routes_from_timetable(
     timetable_file=DEFAULT_TIMETABLE,
-    network_graph_file="case_study_network.gpickle",
+    network_graph_file=INTERNAL_NETWORK_DIR / "case_study_network.gpickle",
     minimum_junction_angle=90.0,
-    route_graph_output="case_study_route_graphs.pkl",
-    station_graph_output="case_study_station_graph.gpickle",
-    station_junction_graph_output="case_study_station_junction_graph.gpickle",
+    route_graph_output=INTERNAL_ROUTES_DIR / "case_study_route_graphs.pkl",
+    station_graph_output=INTERNAL_ROUTES_DIR / "case_study_station_graph.gpickle",
+    station_junction_graph_output=(
+        INTERNAL_ROUTES_DIR / "case_study_station_junction_graph.gpickle"
+    ),
     time_window_start=TIME_WINDOW_START,
     time_window_end=TIME_WINDOW_END,
 ):
@@ -1178,21 +1281,21 @@ def main():
     )
     parser.add_argument(
         "--network-graph",
-        default="case_study_network.gpickle",
+        default=INTERNAL_NETWORK_DIR / "case_study_network.gpickle",
     )
     parser.add_argument(
         "--output",
-        default="case_study_route_graphs.pkl",
+        default=INTERNAL_ROUTES_DIR / "case_study_route_graphs.pkl",
         help="Output pickle containing one graph per train.",
     )
     parser.add_argument(
         "--station-output",
-        default="case_study_station_graph.gpickle",
+        default=INTERNAL_ROUTES_DIR / "case_study_station_graph.gpickle",
         help="Output pickle containing the station-level directed multigraph.",
     )
     parser.add_argument(
         "--station-junction-output",
-        default="case_study_station_junction_graph.gpickle",
+        default=INTERNAL_ROUTES_DIR / "case_study_station_junction_graph.gpickle",
         help=(
             "Output pickle containing the station-and-junction directed "
             "multigraph."
@@ -1208,7 +1311,7 @@ def main():
         "--time-window-start",
         default=TIME_WINDOW_START,
         help=(
-            "Optional inclusive local-time window start (HH:MM:SS); "
+            "Optional inclusive local-time window start (HH:MM or HH:MM:SS); "
             "requires --time-window-end."
         ),
     )
@@ -1216,7 +1319,7 @@ def main():
         "--time-window-end",
         default=TIME_WINDOW_END,
         help=(
-            "Optional inclusive local-time window end (HH:MM:SS); "
+            "Optional inclusive local-time window end (HH:MM or HH:MM:SS); "
             "requires --time-window-start."
         ),
     )

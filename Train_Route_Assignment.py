@@ -28,6 +28,13 @@ from typing import Any, Iterable, Mapping
 
 import networkx as nx
 
+from project_paths import (
+    INTERNAL_NETWORK_DIR,
+    OUTPUT_ROUTE_ASSIGNMENT_DIR,
+    cleanup_stale_output_files,
+    ensure_parent_directory,
+)
+
 
 SPRINTER = "sprinter"
 NON_SPRINTER_CATEGORIES = {"intercity", "freight", "maglev", "ice"}
@@ -487,17 +494,31 @@ def load_trains(path: str | Path, metadata_path: str | Path | None = None) -> li
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--network", default="case_study_network.gpickle")
+    parser.add_argument(
+        "--network",
+        default=INTERNAL_NETWORK_DIR / "case_study_network.gpickle",
+    )
     parser.add_argument("--trains", required=True)
     parser.add_argument("--metadata", default=None)
-    parser.add_argument("--output", default="assigned_train_routes.json")
+    parser.add_argument(
+        "--output",
+        default=OUTPUT_ROUTE_ASSIGNMENT_DIR / "assigned_train_routes.json",
+    )
     args = parser.parse_args()
     with Path(args.network).open("rb") as handle:
         graph = pickle.load(handle)
     assignments = assign_train_routes(
         graph, load_trains(args.trains, args.metadata)
     )
-    Path(args.output).write_text(
+    output_target = Path(args.output)
+    cleanup_stale_output_files(
+        (
+            (OUTPUT_ROUTE_ASSIGNMENT_DIR, "assigned_train_routes*.json"),
+            (output_target.parent, output_target.name),
+        )
+    )
+    output_path = ensure_parent_directory(output_target)
+    output_path.write_text(
         json.dumps(assignments, indent=2, default=str) + "\n",
         encoding="utf-8",
     )
