@@ -2128,11 +2128,35 @@ def load_and_populate_route_events(
 				"visit_index": visit_index,
 			})
 
+	activities_by_visit = defaultdict(list)
+	for activity in station_activity_events:
+		activities_by_visit[
+			(activity["route"], activity["visit_index"])
+		].append(activity)
+
 	route_node_events = {}
 	for route_key, route in route_data.items():
 		route_node_events[route_key] = {}
 		route_nodes = list(route["nodes"])
 		for visit_index, node in enumerate(route_nodes):
+			visit_activities = activities_by_visit.get(
+				(route_key, visit_index),
+				[],
+			)
+			if visit_activities:
+				route_activity = next(
+					(
+						activity
+						for activity in visit_activities
+						if activity["event_type"]
+						in {"depart", "departure"}
+					),
+					visit_activities[0],
+				)
+				route_node_events[route_key][visit_index] = (
+					route_activity["event_id"]
+				)
+				continue
 			event_id = add_event(
 				"route_node",
 				route_key,

@@ -9,7 +9,6 @@ import json
 import re
 from collections import defaultdict, deque
 from datetime import datetime
-from itertools import combinations
 from pathlib import Path
 from typing import TypeAlias
 
@@ -2300,6 +2299,12 @@ def load_and_populate_route_events(
 				"visit_index": visit_index,
 			})
 
+	activities_by_visit = defaultdict(list)
+	for activity in station_activity_events:
+		activities_by_visit[
+			(activity["route"], activity["visit_index"])
+		].append(activity)
+
 	route_node_events = {}
 	for route_key, route in route_data.items():
 		route_node_events[route_key] = {}
@@ -2313,6 +2318,24 @@ def load_and_populate_route_events(
 				# its event variable instead of creating a duplicate timestamp.
 				route_node_events[route_key][visit_index] = (
 					run_through_event_id
+				)
+				continue
+			visit_activities = activities_by_visit.get(
+				(route_key, visit_index),
+				[],
+			)
+			if visit_activities:
+				route_activity = next(
+					(
+						activity
+						for activity in visit_activities
+						if activity["event_type"]
+						in {"depart", "departure"}
+					),
+					visit_activities[0],
+				)
+				route_node_events[route_key][visit_index] = (
+					route_activity["event_id"]
 				)
 				continue
 			event_id = add_event(
@@ -3025,6 +3048,19 @@ def validate_solution_event_order(
 				return matching_events
 		return []
 
+	def station_stop_visit(route_nodes, stop, first_occurrence):
+		node_id = stop.get("stopping_node_id")
+		if node_id is None:
+			return None
+		matching_visits = [
+			visit_index
+			for visit_index, route_node_id in enumerate(route_nodes)
+			if route_node_id == int(node_id)
+		]
+		if not matching_visits:
+			return None
+		return matching_visits[0 if first_occurrence else -1]
+
 	incoming_event_types = (
 		{"arrive", "arrival"},
 		{"run_through", "pass_through"},
@@ -3045,6 +3081,25 @@ def validate_solution_event_order(
 		]
 		if not route_nodes:
 			continue
+		station_stops = graph.graph.get("station_stops", ()) or ()
+		first_station_visit = (
+			station_stop_visit(
+				route_nodes,
+				station_stops[0],
+				True,
+			)
+			if station_stops
+			else None
+		)
+		last_station_visit = (
+			station_stop_visit(
+				route_nodes,
+				station_stops[-1],
+				len(station_stops) == 1,
+			)
+			if station_stops
+			else None
+		)
 		incoming_times = {}
 		outgoing_times = {}
 		for visit_index, node_id in enumerate(route_nodes):
@@ -3065,6 +3120,24 @@ def validate_solution_event_order(
 				visit_events,
 				outgoing_event_types,
 			)
+			if (
+				not incoming_visit_events
+				and visit_index == first_station_visit
+				and any(
+					item.event_type in {"depart", "departure"}
+					for item in visit_events
+				)
+			):
+				incoming_visit_events = outgoing_visit_events
+			if (
+				not outgoing_visit_events
+				and visit_index == last_station_visit
+				and any(
+					item.event_type in {"arrive", "arrival"}
+					for item in visit_eventsf
+				)
+			):
+				outgoing_visit_events = incoming_visit_events
 			if not incoming_visit_events or not outgoing_visit_events:
 				violations.append({
 					"route_id": route_key,
@@ -4980,6 +5053,7 @@ def build_sequence_optimization_model(
 	model = gp.Model("Thesis Model")
 	model.params.Threads = 8
 	model.params.NodefileStart = 0.5
+	model.Params.Cutoff = 1000192.50
 
 	# Tight propagated intervals are variable bounds, not only separate rows.
 	x = model.addVars(
@@ -5244,8 +5318,6 @@ def build_sequence_optimization_model(
 		event_key_fn,
 	)
 
-
-
 	headway_pairs_by_visit = defaultdict(list)
 	route_ids_by_service = {}
 	for first_id, second_id in headway_edges:
@@ -5473,7 +5545,7 @@ def add_headway_transitivity_constraints(
 	event_key_values,
 	event_key_fn,
 ):
-	"""Add location-local transitivity cuts for triple headway orderings."""
+	"""Add transitivity cuts for complete triangles in the headway graph."""
 	event_key_to_dense_index = {
 		key: index for index, key in enumerate(event_key_values)
 	}
@@ -5481,68 +5553,99 @@ def add_headway_transitivity_constraints(
 		int(getattr(item, "event_id", event_id)): item
 		for event_id, item in enumerate(events)
 	}
+	neighbors_by_location = defaultdict(
+		lambda: defaultdict(lambda: defaultdict(set))
+	)
+	ordering_by_pair = {}
 
-	def ordering_relation(first_id, second_id):
-		first_key = event_key_fn(first_id)
-		second_key = event_key_fn(second_id)
-		forward_pair = (
-			event_key_to_dense_index[first_key],
-			event_key_to_dense_index[second_key],
-		)
-		if forward_pair in ordering_variables:
-			return ordering_variables[forward_pair]
-		reverse_pair = (
-			event_key_to_dense_index[second_key],
-			event_key_to_dense_index[first_key],
-		)
-		if reverse_pair in ordering_variables:
-			return 1 - ordering_variables[reverse_pair]
-		return None
-
-	if not events_by_id:
-		return 0
-
-	event_ids_by_location = defaultdict(set)
 	for first_id, second_id in headway_edges:
-		if first_id not in events_by_id or second_id not in events_by_id:
+		first = events_by_id.get(first_id)
+		second = events_by_id.get(second_id)
+		if (
+			first is None
+			or second is None
+			or first.location_id != second.location_id
+			or first.service_id_internal == second.service_id_internal
+		):
 			continue
-		first = events_by_id[first_id]
-		second = events_by_id[second_id]
-		if first.location_id == second.location_id:
-			event_ids_by_location[first.location_id].update((
-				first_id,
-				second_id,
-			))
+
+		pair = tuple(sorted((first_id, second_id)))
+		if pair not in ordering_by_pair:
+			first_key = event_key_fn(pair[0])
+			second_key = event_key_fn(pair[1])
+			if (
+				first_key not in event_key_to_dense_index
+				or second_key not in event_key_to_dense_index
+			):
+				continue
+			first_index = event_key_to_dense_index[first_key]
+			second_index = event_key_to_dense_index[second_key]
+			forward_pair = (first_index, second_index)
+			reverse_pair = (second_index, first_index)
+			if forward_pair in ordering_variables:
+				ordering_by_pair[pair] = ordering_variables[forward_pair]
+			elif reverse_pair in ordering_variables:
+				ordering_by_pair[pair] = (
+					1 - ordering_variables[reverse_pair]
+				)
+			else:
+				continue
+
+		location_id = first.location_id
+		neighbors_by_location[location_id][pair[0]][
+			events_by_id[pair[1]].service_id_internal
+		].add(pair[1])
+		neighbors_by_location[location_id][pair[1]][
+			events_by_id[pair[0]].service_id_internal
+		].add(pair[0])
 
 	constraint_count = 0
-	for location_id, event_ids in event_ids_by_location.items():
-		for first_id, second_id, third_id in combinations(sorted(event_ids), 3):
-			first = events_by_id[first_id]
-			second = events_by_id[second_id]
-			third = events_by_id[third_id]
-			if len({
-				first.service_id_internal,
-				second.service_id_internal,
-				third.service_id_internal,
-			}) != 3:
-				continue
-
-			relations = (
-				ordering_relation(first_id, second_id),
-				ordering_relation(second_id, third_id),
-				ordering_relation(first_id, third_id),
-			)
-			if any(relation is None for relation in relations):
-				continue
-			first_before_second, second_before_third, first_before_third = relations
-
-			model.addConstr(
-				first_before_second
-				+ second_before_third
-				- first_before_third <= 1,
-				name=f"headway_transitivity[{constraint_count}]",
-			)
-			constraint_count += 1
+	for event_ids_by_event in neighbors_by_location.values():
+		for (
+			first_id,
+			first_neighbors_by_service,
+		) in event_ids_by_event.items():
+			first_service = events_by_id[first_id].service_id_internal
+			for (
+				second_service,
+				second_ids,
+			) in first_neighbors_by_service.items():
+				for second_id in sorted(second_ids):
+					if second_id <= first_id:
+						continue
+					second_neighbors_by_service = (
+						event_ids_by_event[second_id]
+					)
+					for (
+						third_service,
+						first_third_ids,
+					) in first_neighbors_by_service.items():
+						if third_service in {
+							first_service,
+							second_service,
+						}:
+							continue
+						second_third_ids = (
+							second_neighbors_by_service.get(third_service)
+						)
+						if not second_third_ids:
+							continue
+						for third_id in sorted(
+							first_third_ids & second_third_ids
+						):
+							if third_id <= second_id:
+								continue
+							model.addConstr(
+								ordering_by_pair[(first_id, second_id)]
+								+ ordering_by_pair[(second_id, third_id)]
+								- ordering_by_pair[(first_id, third_id)]
+								<= 1,
+								name=(
+									"headway_transitivity"
+									f"[{constraint_count}]"
+								),
+							)
+							constraint_count += 1
 	return constraint_count
 
 
